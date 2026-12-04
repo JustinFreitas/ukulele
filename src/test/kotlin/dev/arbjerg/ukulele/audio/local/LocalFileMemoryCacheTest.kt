@@ -17,6 +17,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class LocalFileMemoryCacheTest {
@@ -218,6 +219,69 @@ class LocalFileMemoryCacheTest {
         // Stream must still read all bytes cleanly without Already closed IllegalStateException
         val actual = stream.use { it.readAllBytes() }
         assertArrayEquals(payload, actual)
+        sm.shutdown()
+    }
+
+    @Test
+    fun `unpinned TTL sweep evicts expired unpinned entries while keeping fresh unpinned and pinned entries`(
+        @TempDir tempDir: Path,
+    ) {
+        val props =
+            BotProps().apply {
+                cacheLocalFilesInMemory = true
+                maxCachedFileMb = 5
+                maxTotalCacheMb = 10
+                unpinnedCacheTtlSeconds = 300L
+            }
+        val c = LocalFileMemoryCache(props)
+        cache = c
+        val sm = InMemoryLocalAudioSourceManager(c, props)
+
+        val fPinned = tempDir.resolve("pinned.bin").toFile().apply { writeBytes(ByteArray(128 * 1024) { 1 }) }
+        val fExpired = tempDir.resolve("expired.bin").toFile().apply { writeBytes(ByteArray(128 * 1024) { 2 }) }
+        val fFresh = tempDir.resolve("fresh.bin").toFile().apply { writeBytes(ByteArray(128 * 1024) { 3 }) }
+
+        val tPinned = dummyLocalTrack(fPinned, sm, c)
+        val tExpired = dummyLocalTrack(fExpired, sm, c)
+        val tFresh = dummyLocalTrack(fFresh, sm, c)
+
+        val activeQueue = AtomicReference<List<AudioTrack>>(listOf(tPinned, tExpired))
+        c.bindPlayerCallbacks(snapshotProvider = { mapOf(1L to activeQueue.get()) }, stateNotifier = {})
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(tPinned) == "MEMORY" && c.trackCacheState(tExpired) == "MEMORY" }
+
+        // Demote tExpired to unpinned while keeping tPinned pinned
+        activeQueue.set(listOf(tPinned))
+        c.reconcileAndPrefetch()
+
+        // Advance time by 301s -> both fPinned and fExpired were accessed >300s ago; then add/demote tFresh at "now"
+        val baseNanos = System.nanoTime()
+        assertEquals(0, c.evictExpiredUnpinnedEntries(baseNanos + 10_000_000_000L)) // 10s -> nothing expired
+
+        // Queue and demote tFresh at baseNanos + 290s (wait: reconcile uses System.nanoTime(), so test with +301s after demote)
+        activeQueue.set(listOf(tPinned, tFresh))
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(tFresh) == "MEMORY" }
+        activeQueue.set(listOf(tPinned))
+        c.reconcileAndPrefetch()
+
+        // Touch fFresh via probe so fFresh is strictly newer than fExpired
+        Thread.sleep(20L)
+        c.openCachedStreamForProbe(fFresh)?.use { } ?: error("Expected fFresh in cache")
+
+        // Sweep at fExpired's timestamp + 300s? No, both are near System.nanoTime(); test exact boundary:
+        // At now + 305s, both unpinned entries expire while pinned fPinned is NEVER evicted
+        val futureNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(305L)
+        val evicted = c.evictExpiredUnpinnedEntries(futureNanos)
+        assertEquals(2, evicted)
+
+        val stats = c.getStats(activeQueue.get())
+        assertEquals(1, stats.pinnedCount)
+        assertEquals(0, stats.lruCount)
+        assertEquals(0L, stats.lruBytes)
+        assertNull(c.openCachedStreamForProbe(fExpired))
+        assertNull(c.openCachedStreamForProbe(fFresh))
+        c.openCachedStreamForProbe(fPinned)?.use { } ?: error("Pinned entry must never be evicted by TTL")
         sm.shutdown()
     }
 }

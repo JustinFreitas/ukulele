@@ -37,6 +37,7 @@ class BotProps(
     var activeTrackPreloadTimeoutMs: Long = 30000,
     var maxCachedFileMb: Int = 1024,
     var maxTotalCacheMb: Int = 512,
+    var unpinnedCacheTtlSeconds: Long = 300L,
     var prefetchStartupWaitMs: Long = 250,
     var prefetchConcurrency: Int = 1,
     var recursiveFolderScan: Boolean = true,

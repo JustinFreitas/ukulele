@@ -143,6 +143,7 @@ class LocalFileMemoryCache(
         }
     private val notifyLock = Any()
     private var scheduledNotify: ScheduledFuture<*>? = null
+    private var scheduledLruSweep: ScheduledFuture<*>? = null
 
     init {
         if (isEnabled) {
@@ -150,6 +151,21 @@ class LocalFileMemoryCache(
                 prefetchScope.launch {
                     runPrefetchWorkerLoop()
                 }
+            }
+            if (botProps.unpinnedCacheTtlSeconds > 0L) {
+                scheduledLruSweep =
+                    notifyScheduler.scheduleAtFixedRate(
+                        {
+                            try {
+                                evictExpiredUnpinnedEntries()
+                            } catch (e: Exception) {
+                                log.debug("Error during unpinned cache TTL sweep: {}", e.message)
+                            }
+                        },
+                        LRU_SWEEP_INTERVAL_SECONDS,
+                        LRU_SWEEP_INTERVAL_SECONDS,
+                        TimeUnit.SECONDS,
+                    )
             }
         }
         if (meterRegistry != null) {
@@ -994,12 +1010,44 @@ class LocalFileMemoryCache(
         return getStats(null)
     }
 
+    /**
+     * Evicts unpinned LRU entries that have been idle for at least `unpinnedCacheTtlSeconds`,
+     * releasing their off-heap arenas outside [cacheLock]. Pinned entries are never touched.
+     */
+    internal fun evictExpiredUnpinnedEntries(nowNanos: Long = System.nanoTime()): Int {
+        val ttlSeconds = botProps.unpinnedCacheTtlSeconds
+        if (!isEnabled || shuttingDown.get() || ttlSeconds <= 0L) return 0
+        val ttlNanos = TimeUnit.SECONDS.toNanos(ttlSeconds)
+        val toRelease = mutableListOf<SharedMemoryBlock>()
+
+        synchronized(cacheLock) {
+            val iter = entries.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                if (!entry.pinned && (nowNanos - entry.lastAccessedNanos) >= ttlNanos) {
+                    iter.remove()
+                    lruBytes = (lruBytes - entry.length).coerceAtLeast(0L)
+                    evictions.incrementAndGet()
+                    toRelease.add(entry.block)
+                }
+            }
+        }
+
+        toRelease.forEach { it.release() }
+        if (toRelease.isNotEmpty()) {
+            log.debug("Evicted {} expired unpinned cache entry(s) after {}s idle TTL", toRelease.size, ttlSeconds)
+        }
+        return toRelease.size
+    }
+
     override fun destroy() {
         if (!shuttingDown.compareAndSet(false, true)) return
         synchronized(notifyLock) {
             scheduledNotify?.cancel(false)
             scheduledNotify = null
         }
+        scheduledLruSweep?.cancel(false)
+        scheduledLruSweep = null
         notifyScheduler.shutdownNow()
         prefetchSignal.close()
         prefetchScope.cancel()
@@ -1028,5 +1076,6 @@ class LocalFileMemoryCache(
         const val BYTES_PER_MB: Long = 1024L * 1024L
         const val PREFETCH_CHUNK_BYTES: Int = 256 * 1024
         const val NOTIFY_DEBOUNCE_MS: Long = 500L
+        const val LRU_SWEEP_INTERVAL_SECONDS: Long = 60L
     }
 }
