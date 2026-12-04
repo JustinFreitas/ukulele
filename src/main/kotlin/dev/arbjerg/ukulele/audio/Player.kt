@@ -146,6 +146,7 @@ class Player(
     private var suppressStartOffsetFor: AudioTrack? = null
 
     private val playLock = Any()
+    val queueEpoch = AtomicLong(0L)
     private val voiceDisconnectAutoPausedAtMs = AtomicLong(0L)
     internal var clockMillis: () -> Long = System::currentTimeMillis
 
@@ -353,6 +354,7 @@ class Player(
      */
     fun add(vararg tracks: AudioTrack): Boolean {
         queue.add(*tracks)
+        queueEpoch.incrementAndGet()
         var started = false
         synchronized(playLock) {
             if (player.playingTrack == null) {
@@ -503,6 +505,7 @@ class Player(
     }
 
     fun stop() {
+        queueEpoch.incrementAndGet()
         clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         cancelPendingSeek()
@@ -812,6 +815,7 @@ class Player(
     }
 
     fun destroy() {
+        queueEpoch.incrementAndGet()
         clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         cancelPendingSeek()

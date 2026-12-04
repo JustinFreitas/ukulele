@@ -6,6 +6,7 @@ import dev.arbjerg.ukulele.data.GuildProperties
 import dev.arbjerg.ukulele.features.HelpContext
 import net.dv8tion.jda.api.entities.Guild
 import net.dv8tion.jda.api.entities.Member
+import net.dv8tion.jda.api.entities.Message
 import net.dv8tion.jda.api.entities.MessageEmbed
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent
@@ -46,6 +47,11 @@ abstract class CommandContext(
     abstract val argumentText: String
 
     abstract fun reply(msg: String)
+
+    open fun replyEditable(
+        msg: String,
+        onSent: (Message) -> Unit,
+    ) = reply(msg)
 
     abstract fun replyMsg(msg: MessageCreateData)
 
@@ -91,6 +97,17 @@ class SlashCommandContext(
             event.hook.editOriginal(msg).queue()
         } else {
             event.hook.sendMessage(msg).queue()
+        }
+    }
+
+    override fun replyEditable(
+        msg: String,
+        onSent: (Message) -> Unit,
+    ) {
+        if (firstReply.getAndSet(false)) {
+            event.hook.editOriginal(msg).queue(onSent)
+        } else {
+            event.hook.sendMessage(msg).queue(onSent)
         }
     }
 

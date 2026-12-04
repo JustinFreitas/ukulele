@@ -8,6 +8,7 @@ import dev.arbjerg.ukulele.api.CacheStatsDto
 import dev.arbjerg.ukulele.config.BotProps
 import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -15,6 +16,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.annotation.Autowired
@@ -103,6 +105,7 @@ class LocalFileMemoryCache(
     private val pendingPrefetchQueue = ArrayDeque<PrefetchTarget>()
     private val pendingPrefetchKeySet = HashSet<String>()
     private val oversizedFiles = HashMap<String, UncacheableRecord>()
+    private val drainWaiters = HashSet<CompletableDeferred<Unit>>()
 
     private var pinnedBytes: Long = 0L
     private var lruBytes: Long = 0L
@@ -463,6 +466,7 @@ class LocalFileMemoryCache(
 
         val now = System.nanoTime()
         var hasWork = false
+        var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
 
         synchronized(cacheLock) {
             pinnedKeys.clear()
@@ -496,8 +500,12 @@ class LocalFileMemoryCache(
                 }
             }
             hasWork = pendingPrefetchQueue.isNotEmpty()
+            if (!hasWork && inFlight.isEmpty()) {
+                waitersToComplete = completeDrainWaitersLocked()
+            }
         }
 
+        waitersToComplete.forEach { it.complete(Unit) }
         if (hasWork) {
             prefetchSignal.trySend(Unit)
         }
@@ -705,15 +713,56 @@ class LocalFileMemoryCache(
             return null
         } finally {
             var wakeWorker = false
+            var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
             synchronized(cacheLock) {
                 if (!reservationReleased) {
                     reservedInFlightBytes = (reservedInFlightBytes - size).coerceAtLeast(0L)
                 }
                 inFlight.remove(key, future)
                 wakeWorker = pendingPrefetchQueue.isNotEmpty()
+                if (!wakeWorker && inFlight.isEmpty()) {
+                    waitersToComplete = completeDrainWaitersLocked()
+                }
             }
+            waitersToComplete.forEach { it.complete(Unit) }
             if (wakeWorker && !shuttingDown.get()) {
                 prefetchSignal.trySend(Unit)
+            }
+        }
+    }
+
+    private fun completeDrainWaitersLocked(): List<CompletableDeferred<Unit>> {
+        if (drainWaiters.isEmpty()) return emptyList()
+        val toComplete = drainWaiters.toList()
+        drainWaiters.clear()
+        return toComplete
+    }
+
+    /**
+     * Suspends until all pending/in-flight prefetch work drains, or [timeoutMs] elapses.
+     * Returns `false` immediately if caching is disabled or nothing is currently pending/in-flight.
+     */
+    suspend fun awaitPrefetchDrain(timeoutMs: Long = 120_000L): Boolean {
+        if (!isEnabled || shuttingDown.get() || timeoutMs <= 0L) return false
+        val deferred = CompletableDeferred<Unit>()
+        val registered =
+            synchronized(cacheLock) {
+                if (!isEnabled || shuttingDown.get() || (pendingPrefetchQueue.isEmpty() && inFlight.isEmpty())) {
+                    false
+                } else {
+                    drainWaiters.add(deferred)
+                    true
+                }
+            }
+        if (!registered) return false
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                deferred.await()
+                true
+            } ?: false
+        } finally {
+            synchronized(cacheLock) {
+                drainWaiters.remove(deferred)
             }
         }
     }
@@ -906,6 +955,7 @@ class LocalFileMemoryCache(
         prefetchSignal.close()
         prefetchScope.cancel()
         prefetchExecutor.shutdownNow()
+        var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
         synchronized(cacheLock) {
             inFlight.values.forEach { it.complete(null) }
             inFlight.clear()
@@ -917,7 +967,9 @@ class LocalFileMemoryCache(
             pinnedBytes = 0L
             lruBytes = 0L
             reservedInFlightBytes = 0L
+            waitersToComplete = completeDrainWaitersLocked()
         }
+        waitersToComplete.forEach { it.complete(Unit) }
     }
 
     companion object {

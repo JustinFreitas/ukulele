@@ -1,21 +1,27 @@
 package dev.arbjerg.ukulele.command
 
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
+import com.sedmelluq.discord.lavaplayer.source.local.LocalAudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import dev.arbjerg.ukulele.audio.AudioLoadOutcome
+import dev.arbjerg.ukulele.audio.Player
 import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
 import dev.arbjerg.ukulele.audio.awaitLoadItem
+import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
 import dev.arbjerg.ukulele.audio.local.LocalPathInputUtils
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.jda.Command
 import dev.arbjerg.ukulele.jda.CommandContext
+import dev.arbjerg.ukulele.jda.CommandScope
 import dev.arbjerg.ukulele.utils.TextUtils
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import net.dv8tion.jda.api.Permission
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 
 @Component
@@ -24,6 +30,8 @@ class PlayCommand(
     val apm: AudioPlayerManager,
     val botProps: BotProps,
     val queueCommand: QueueCommand,
+    @Autowired(required = false) private val localFileCache: LocalFileMemoryCache? = null,
+    @Autowired(required = false) private val commandScope: CommandScope? = null,
 ) : Command("play", "p") {
     override suspend fun CommandContext.invoke() {
         if (!ensureVoiceChannel()) return
@@ -183,6 +191,7 @@ class PlayCommand(
         }
 
         val started = player.add(*accepted.toTypedArray())
+        val epoch = player.queueEpoch.get()
 
         val header =
             buildString {
@@ -202,21 +211,51 @@ class PlayCommand(
                 }
             }
 
-        val message =
-            if (accepted.size >= 2) {
-                val remainingBudget = (QueueCommand.MAX_DISCORD_MESSAGE_LEN - header.length - 2).coerceAtLeast(0)
-                val queueBlock = queueCommand.printQueue(player, 1)
-                if (remainingBudget > 80) {
-                    "$header\n\n${TextUtils.truncate(queueBlock, remainingBudget)}"
-                } else {
-                    TextUtils.truncate(header, QueueCommand.MAX_DISCORD_MESSAGE_LEN)
+        val showQueue = accepted.size >= 2
+        val initialMessage = buildSummaryMessage(header, showQueue, player)
+
+        val cache = localFileCache
+        val scope = commandScope
+        val shouldWatchCache =
+            showQueue && cache?.isEnabled == true && scope != null && accepted.any { it is LocalAudioTrack }
+
+        if (!shouldWatchCache) {
+            reply(initialMessage)
+            return
+        }
+
+        replyEditable(initialMessage) { sentMsg ->
+            scope.launch {
+                val drained = cache.awaitPrefetchDrain()
+                if (!drained) return@launch
+                if (player.queueEpoch.get() != epoch || player.tracks.isEmpty()) return@launch
+                val updated = buildSummaryMessage(header, showQueue = true, player = player)
+                if (updated != initialMessage) {
+                    sentMsg.editMessage(updated).queue(
+                        {},
+                        { ex -> command.log.debug("Failed to update /play queue message after cache prime: {}", ex.message) },
+                    )
                 }
+            }
+        }
+    }
+
+    private fun buildSummaryMessage(
+        header: String,
+        showQueue: Boolean,
+        player: Player,
+    ): String =
+        if (showQueue) {
+            val remainingBudget = (QueueCommand.MAX_DISCORD_MESSAGE_LEN - header.length - 2).coerceAtLeast(0)
+            val queueBlock = queueCommand.printQueue(player, 1)
+            if (remainingBudget > 80) {
+                "$header\n\n${TextUtils.truncate(queueBlock, remainingBudget)}"
             } else {
                 TextUtils.truncate(header, QueueCommand.MAX_DISCORD_MESSAGE_LEN)
             }
-
-        reply(message)
-    }
+        } else {
+            TextUtils.truncate(header, QueueCommand.MAX_DISCORD_MESSAGE_LEN)
+        }
 
     private val AudioTrack.isOverDurationLimit: Boolean
         get() = botProps.trackDurationLimit > 0 && botProps.trackDurationLimit <= (duration / 60000)
