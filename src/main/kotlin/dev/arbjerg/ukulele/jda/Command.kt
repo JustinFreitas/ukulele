@@ -3,6 +3,7 @@ package dev.arbjerg.ukulele.jda
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.utils.TextUtils
+import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
 import net.dv8tion.jda.api.interactions.commands.OptionType
 import net.dv8tion.jda.api.interactions.commands.build.Commands
 import net.dv8tion.jda.api.interactions.commands.build.SlashCommandData
@@ -15,6 +16,7 @@ abstract class Command(
 ) {
     val log: Logger = LoggerFactory.getLogger(javaClass)
     open val ephemeral: Boolean = false
+    open val autoComplete: Boolean = false
 
     suspend fun invoke0(ctx: CommandContext) {
         try {
@@ -39,7 +41,9 @@ abstract class Command(
     open fun buildSlashData(): SlashCommandData =
         Commands
             .slash(name, shortDescription())
-            .addOption(OptionType.STRING, "args", "Optional command arguments", false)
+            .addOption(OptionType.STRING, "args", "Optional command arguments", false, autoComplete)
+
+    open fun onAutoComplete(event: CommandAutoCompleteInteractionEvent) {}
 
     /** A <=100 char description for Discord, derived from this command's provideHelp text. */
     private fun shortDescription(): String {

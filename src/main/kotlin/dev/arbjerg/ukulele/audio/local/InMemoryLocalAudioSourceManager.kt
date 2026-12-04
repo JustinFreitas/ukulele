@@ -109,10 +109,10 @@ class InMemoryLocalAudioSourceManager(
         val effectiveReference = AudioReference(file.path, fallbackTitle)
         val hints = MediaContainerHints.from(null, fileExtension)
 
-        val cachedBytes = cache.getValidCachedBytesForProbe(file)
-        if (cachedBytes != null) {
+        val cachedStream = cache.openCachedStreamForProbe(file)
+        if (cachedStream != null) {
             try {
-                ByteArraySeekableInputStream(cachedBytes).use { stream ->
+                cachedStream.use { stream ->
                     return MediaContainerDetection(containerRegistry, effectiveReference, stream, hints).detectContainer()
                 }
             } catch (e: IOException) {

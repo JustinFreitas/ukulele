@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import net.dv8tion.jda.api.entities.Guild
 import net.dv8tion.jda.api.entities.Member
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel
+import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -61,6 +62,27 @@ class CommandManager(
 
             log.info("Slash invocation: /${event.name} ${event.getOption("args")?.asString ?: ""}")
             command.invoke0(ctx)
+        }
+    }
+
+    /** Dispatch a Discord slash command autocomplete request without blocking the JDA thread. */
+    fun onAutoComplete(event: CommandAutoCompleteInteractionEvent) {
+        if (event.guild == null || event.member == null) {
+            event.replyChoices(emptyList()).queue()
+            return
+        }
+
+        val command = registry[event.name]
+        if (command == null || !command.autoComplete) {
+            event.replyChoices(emptyList()).queue()
+            return
+        }
+
+        try {
+            command.onAutoComplete(event)
+        } catch (t: Throwable) {
+            log.warn("Autocomplete failed for /{}", event.name, t)
+            event.replyChoices(emptyList()).queue()
         }
     }
 }

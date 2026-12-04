@@ -9,6 +9,7 @@ import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
 import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
+import dev.arbjerg.ukulele.audio.local.LocalPathIndexService
 import dev.arbjerg.ukulele.audio.local.LocalPathInputUtils
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.features.HelpContext
@@ -21,6 +22,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import net.dv8tion.jda.api.Permission
+import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 
@@ -32,7 +34,19 @@ class PlayCommand(
     val queueCommand: QueueCommand,
     @Autowired(required = false) private val localFileCache: LocalFileMemoryCache? = null,
     @Autowired(required = false) private val commandScope: CommandScope? = null,
+    @Autowired(required = false) private val localPathIndexService: LocalPathIndexService? = null,
 ) : Command("play", "p") {
+    override val autoComplete: Boolean = true
+
+    override fun onAutoComplete(event: CommandAutoCompleteInteractionEvent) {
+        if (event.focusedOption.name != "args") {
+            event.replyChoices(emptyList()).queue()
+            return
+        }
+        val choices = localPathIndexService?.suggest(event.focusedOption.value, event.user.id) ?: emptyList()
+        event.replyChoices(choices).queue()
+    }
+
     override suspend fun CommandContext.invoke() {
         if (!ensureVoiceChannel()) return
 
@@ -80,7 +94,7 @@ class PlayCommand(
     private suspend fun CommandContext.resolveIdentifier(identifier: String): IdentifierLoadResult {
         val parsed = LocalPathInputUtils.parsePlayIdentifier(identifier) ?: return IdentifierLoadResult()
         val queueLabel = parsed.queueLabel
-        val source = parsed.source
+        val source = localPathIndexService?.resolve(parsed.source) ?: parsed.source
         val startOffsetMs = parsed.startOffsetMs
 
         // Configured default playlist comes from trusted ukulele.yml; direct Discord args enforce invoker check.

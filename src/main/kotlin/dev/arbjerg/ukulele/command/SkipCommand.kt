@@ -1,15 +1,51 @@
 package dev.arbjerg.ukulele.command
 
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
+import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.jda.Command
 import dev.arbjerg.ukulele.jda.CommandContext
 import dev.arbjerg.ukulele.utils.TextUtils
+import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
+import net.dv8tion.jda.api.interactions.commands.Command as JdaCommand
 
 @Suppress("SameParameterValue")
 @Component
-class SkipCommand : Command("skip", "s") {
+class SkipCommand(
+    @Autowired(required = false) private val playerRegistry: PlayerRegistry? = null,
+) : Command("skip", "s") {
+    override val autoComplete: Boolean = true
+
+    override fun onAutoComplete(event: CommandAutoCompleteInteractionEvent) {
+        val guild = event.guild
+        if (guild == null || event.focusedOption.name != "args") {
+            event.replyChoices(emptyList()).queue()
+            return
+        }
+        val tracks = playerRegistry?.getExisting(guild.idLong)?.tracks ?: emptyList()
+        val query =
+            event.focusedOption.value
+                .trim()
+                .lowercase()
+        val choices =
+            tracks
+                .asSequence()
+                .mapIndexedNotNull { index, track ->
+                    val pos = (index + 1).toString()
+                    val title = track.info.title ?: "Unknown Track"
+                    val label = "$pos. $title".take(100)
+                    if (query.isEmpty() || label.lowercase().contains(query) || pos.startsWith(query)) {
+                        JdaCommand.Choice(label, pos)
+                    } else {
+                        null
+                    }
+                }.take(25)
+                .toList()
+        event.replyChoices(choices).queue()
+    }
+
     override suspend fun CommandContext.invoke() {
         val args = argumentText.split("\\s+".toRegex())
         when {

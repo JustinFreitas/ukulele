@@ -22,8 +22,12 @@ import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 import java.io.File
+import java.lang.foreign.Arena
+import java.lang.management.ManagementFactory
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
@@ -52,7 +56,7 @@ enum class PlaybackSource {
 class LocalFileMemoryCache(
     private val botProps: BotProps,
     meterRegistry: MeterRegistry?,
-    maxJvmMemoryOverrideBytes: Long?,
+    maxOsMemoryOverrideBytes: Long?,
 ) : DisposableBean {
     @Autowired
     constructor(
@@ -62,8 +66,8 @@ class LocalFileMemoryCache(
 
     constructor(
         botProps: BotProps,
-        maxJvmMemoryOverrideBytes: Long? = null,
-    ) : this(botProps, null, maxJvmMemoryOverrideBytes)
+        maxOsMemoryOverrideBytes: Long? = null,
+    ) : this(botProps, null, maxOsMemoryOverrideBytes)
 
     private val log = LoggerFactory.getLogger(LocalFileMemoryCache::class.java)
 
@@ -71,17 +75,14 @@ class LocalFileMemoryCache(
         get() = botProps.cacheLocalFilesInMemory && effectiveMaxTotalBytes > 0L
 
     val maxCachedFileBytes: Long =
-        minOf(
-            botProps.maxCachedFileMb.coerceAtLeast(0).toLong() * BYTES_PER_MB,
-            MAX_ARRAY_BYTES,
-        )
+        botProps.maxCachedFileMb.coerceAtLeast(0).toLong() * BYTES_PER_MB
 
-    val effectiveMaxTotalBytes: Long = computeEffectiveMaxTotalBytes(maxJvmMemoryOverrideBytes)
+    val effectiveMaxTotalBytes: Long = computeEffectiveMaxTotalBytes(maxOsMemoryOverrideBytes)
 
     private class CacheEntry(
         val key: String,
         val rawPath: String,
-        val bytes: ByteArray,
+        val block: SharedMemoryBlock,
         val lastModifiedMillis: Long,
         val length: Long,
         var pinned: Boolean,
@@ -101,7 +102,7 @@ class LocalFileMemoryCache(
     private val cacheLock = Any()
     private val entries = HashMap<String, CacheEntry>()
     private val pinnedKeys = HashSet<String>()
-    private val inFlight = HashMap<String, CompletableFuture<ByteArray?>>()
+    private val inFlight = HashMap<String, CompletableFuture<SharedMemoryBlock?>>()
     private val pendingPrefetchQueue = ArrayDeque<PrefetchTarget>()
     private val pendingPrefetchKeySet = HashSet<String>()
     private val oversizedFiles = HashMap<String, UncacheableRecord>()
@@ -156,35 +157,47 @@ class LocalFileMemoryCache(
         }
     }
 
-    private fun computeEffectiveMaxTotalBytes(maxJvmMemoryOverrideBytes: Long?): Long {
+    private fun computeEffectiveMaxTotalBytes(maxOsMemoryOverrideBytes: Long?): Long {
         if (!botProps.cacheLocalFilesInMemory) return 0L
         val configuredBytes = botProps.maxTotalCacheMb.coerceAtLeast(0).toLong() * BYTES_PER_MB
         if (configuredBytes <= 0L) return 0L
 
-        val jvmMax = maxJvmMemoryOverrideBytes ?: Runtime.getRuntime().maxMemory()
-        if (jvmMax <= 0L || jvmMax == Long.MAX_VALUE) {
+        val osTotal = maxOsMemoryOverrideBytes ?: readPhysicalMemoryBytes()
+        if (osTotal <= 0L || osTotal == Long.MAX_VALUE) {
             return configuredBytes
         }
 
         val safeCeiling =
-            if (jvmMax > 3L * 1024L * BYTES_PER_MB) {
-                minOf((jvmMax * 0.85).toLong(), jvmMax - 1536L * BYTES_PER_MB)
+            if (osTotal > 4L * 1024L * BYTES_PER_MB) {
+                minOf((osTotal * 0.85).toLong(), osTotal - 2048L * BYTES_PER_MB)
             } else {
-                (jvmMax * 0.75).toLong()
+                (osTotal * 0.75).toLong()
             }.coerceAtLeast(0L)
 
         if (configuredBytes > safeCeiling) {
             log.warn(
-                "Configured maxTotalCacheMb ({} MB) exceeds safe JVM heap ceiling ({} MB for maxMemory={} MB); clamping cache to {} MB",
+                "Configured maxTotalCacheMb ({} MB) exceeds safe OS RAM ceiling ({} MB for totalMemory={} MB); clamping cache to {} MB",
                 configuredBytes / BYTES_PER_MB,
                 safeCeiling / BYTES_PER_MB,
-                jvmMax / BYTES_PER_MB,
+                osTotal / BYTES_PER_MB,
                 safeCeiling / BYTES_PER_MB,
             )
             return safeCeiling
         }
         return configuredBytes
     }
+
+    private fun readPhysicalMemoryBytes(): Long =
+        try {
+            val osBean = ManagementFactory.getOperatingSystemMXBean()
+            if (osBean is com.sun.management.OperatingSystemMXBean) {
+                osBean.totalMemorySize
+            } else {
+                Long.MAX_VALUE
+            }
+        } catch (_: Exception) {
+            Long.MAX_VALUE
+        }
 
     private fun registerMetrics(registry: MeterRegistry) {
         Gauge
@@ -238,10 +251,11 @@ class LocalFileMemoryCache(
     }
 
     /**
-     * Used during `loadItem()` container probing: returns cached bytes if the file is already resident
-     * in RAM and its `(lastModified, size)` on disk matches, invalidating stale unpinned entries if modified.
+     * Used during `loadItem()` container probing: opens a ref-counted off-heap stream if the file is
+     * already resident in RAM and its `(lastModified, size)` on disk matches, invalidating stale
+     * unpinned entries if modified. Callers must close the returned stream.
      */
-    fun getValidCachedBytesForProbe(file: File): ByteArray? {
+    fun openCachedStreamForProbe(file: File): SeekableInputStream? {
         if (!isEnabled || shuttingDown.get()) return null
         val key = LocalPathInputUtils.normalizeCacheKey(file.path) ?: return null
         val attrs =
@@ -253,21 +267,29 @@ class LocalFileMemoryCache(
         val lastMod = attrs.lastModifiedTime().toMillis()
         val length = attrs.size()
 
-        synchronized(cacheLock) {
-            val existing = entries[key] ?: return null
-            if (existing.lastModifiedMillis == lastMod && existing.length == length) {
-                existing.lastAccessedNanos = System.nanoTime()
-                hits.incrementAndGet()
-                return existing.bytes
+        var staleToRelease: SharedMemoryBlock? = null
+        val stream =
+            synchronized(cacheLock) {
+                val existing = entries[key] ?: return@synchronized null
+                if (existing.lastModifiedMillis == lastMod && existing.length == length) {
+                    if (existing.block.acquire()) {
+                        existing.lastAccessedNanos = System.nanoTime()
+                        hits.incrementAndGet()
+                        return@synchronized MemorySegmentSeekableInputStream(existing.block)
+                    }
+                    return@synchronized null
+                }
+                // File changed on disk since being cached
+                oversizedFiles.remove(key)
+                if (!existing.pinned) {
+                    entries.remove(key)
+                    lruBytes = (lruBytes - existing.length).coerceAtLeast(0L)
+                    staleToRelease = existing.block
+                }
+                null
             }
-            // File changed on disk since being cached
-            oversizedFiles.remove(key)
-            if (!existing.pinned) {
-                entries.remove(key)
-                lruBytes = (lruBytes - existing.length).coerceAtLeast(0L)
-            }
-            return null
-        }
+        staleToRelease?.release()
+        return stream
     }
 
     /**
@@ -289,13 +311,13 @@ class LocalFileMemoryCache(
             return LocalSeekableInputStream(file) to PlaybackSource.DISK
         }
 
-        var pendingFuture: CompletableFuture<ByteArray?>? = null
+        var pendingFuture: CompletableFuture<SharedMemoryBlock?>? = null
         synchronized(cacheLock) {
             val existing = entries[key]
-            if (existing != null) {
+            if (existing != null && existing.block.acquire()) {
                 existing.lastAccessedNanos = System.nanoTime()
                 hits.incrementAndGet()
-                return ByteArraySeekableInputStream(existing.bytes) to PlaybackSource.MEMORY
+                return MemorySegmentSeekableInputStream(existing.block) to PlaybackSource.MEMORY
             }
             pendingFuture = inFlight[key]
             if (botProps.preloadActiveTrackIntoMemory && pendingFuture != null) {
@@ -306,25 +328,25 @@ class LocalFileMemoryCache(
         val future = pendingFuture
         if (botProps.preloadActiveTrackIntoMemory) {
             val timeoutMs = botProps.activeTrackPreloadTimeoutMs.coerceAtLeast(0L)
-            val preloadedBytes =
+            val preloadedBlock =
                 if (future != null && timeoutMs > 0L) {
-                    awaitInFlightBytes(future, timeoutMs)
+                    awaitInFlightBlock(future, timeoutMs)
                 } else if (timeoutMs > 0L) {
                     loadSynchronouslyForActivePlayback(key = key, file = file, timeoutMs = timeoutMs)
                 } else {
                     null
                 }
-            if (preloadedBytes != null) {
+            if (preloadedBlock != null && preloadedBlock.acquire()) {
                 hits.incrementAndGet()
-                return ByteArraySeekableInputStream(preloadedBytes) to PlaybackSource.MEMORY
+                return MemorySegmentSeekableInputStream(preloadedBlock) to PlaybackSource.MEMORY
             }
         } else {
             val waitMs = botProps.prefetchStartupWaitMs
             if (future != null && waitMs > 0L) {
-                val loadedBytes = awaitInFlightBytes(future, waitMs)
-                if (loadedBytes != null) {
+                val loadedBlock = awaitInFlightBlock(future, waitMs)
+                if (loadedBlock != null && loadedBlock.acquire()) {
                     hits.incrementAndGet()
-                    return ByteArraySeekableInputStream(loadedBytes) to PlaybackSource.MEMORY
+                    return MemorySegmentSeekableInputStream(loadedBlock) to PlaybackSource.MEMORY
                 }
             }
         }
@@ -333,10 +355,10 @@ class LocalFileMemoryCache(
         return LocalSeekableInputStream(file) to PlaybackSource.DISK
     }
 
-    private fun awaitInFlightBytes(
-        future: CompletableFuture<ByteArray?>,
+    private fun awaitInFlightBlock(
+        future: CompletableFuture<SharedMemoryBlock?>,
         timeoutMs: Long,
-    ): ByteArray? =
+    ): SharedMemoryBlock? =
         try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
@@ -352,7 +374,7 @@ class LocalFileMemoryCache(
         key: String,
         file: File,
         timeoutMs: Long,
-    ): ByteArray? {
+    ): SharedMemoryBlock? {
         if (shuttingDown.get()) return null
         val path: Path = LocalPathInputUtils.toNormalizedPathOrNull(file.path) ?: return null
         val attrs =
@@ -375,9 +397,10 @@ class LocalFileMemoryCache(
             return null
         }
 
-        var existingBytes: ByteArray? = null
-        var joinedFuture: CompletableFuture<ByteArray?>? = null
-        val ownFuture = CompletableFuture<ByteArray?>()
+        var existingBlock: SharedMemoryBlock? = null
+        var joinedFuture: CompletableFuture<SharedMemoryBlock?>? = null
+        val ownFuture = CompletableFuture<SharedMemoryBlock?>()
+        val toRelease = mutableListOf<SharedMemoryBlock>()
         val reservedOwnLoad =
             synchronized(cacheLock) {
                 if (shuttingDown.get()) {
@@ -388,7 +411,7 @@ class LocalFileMemoryCache(
                     when {
                         existing != null -> {
                             existing.lastAccessedNanos = System.nanoTime()
-                            existingBytes = existing.bytes
+                            existingBlock = existing.block
                             false
                         }
 
@@ -403,7 +426,7 @@ class LocalFileMemoryCache(
                         }
 
                         else -> {
-                            evictUnpinnedLruUntilFitsLocked(size)
+                            evictUnpinnedLruUntilFitsLocked(size, toRelease)
                             if (pinnedBytes + lruBytes + reservedInFlightBytes + size > effectiveMaxTotalBytes) {
                                 false
                             } else {
@@ -419,9 +442,10 @@ class LocalFileMemoryCache(
                     }
                 }
             }
+        toRelease.forEach { it.release() }
 
-        existingBytes?.let { return it }
-        joinedFuture?.let { return awaitInFlightBytes(it, timeoutMs) }
+        existingBlock?.let { return it }
+        joinedFuture?.let { return awaitInFlightBlock(it, timeoutMs) }
         if (!reservedOwnLoad) return null
 
         scheduleGuildStateNotify(immediate = false)
@@ -516,7 +540,7 @@ class LocalFileMemoryCache(
             if (shuttingDown.get()) return
             while (!shuttingDown.get()) {
                 coroutineContext.ensureActive()
-                var blockingLoad: CompletableFuture<ByteArray?>? = null
+                var blockingLoad: CompletableFuture<SharedMemoryBlock?>? = null
                 val target =
                     synchronized(cacheLock) {
                         if (inFlight.size >= concurrency) {
@@ -571,7 +595,8 @@ class LocalFileMemoryCache(
             return
         }
 
-        val future = CompletableFuture<ByteArray?>()
+        val future = CompletableFuture<SharedMemoryBlock?>()
+        val toRelease = mutableListOf<SharedMemoryBlock>()
         val reserved =
             synchronized(cacheLock) {
                 if (shuttingDown.get() || target.key !in pinnedKeys ||
@@ -582,7 +607,7 @@ class LocalFileMemoryCache(
                     // Pinned + in-flight bytes already fill the budget; wait for earlier tracks to finish & unpin
                     false
                 } else {
-                    evictUnpinnedLruUntilFitsLocked(size)
+                    evictUnpinnedLruUntilFitsLocked(size, toRelease)
                     if (pinnedBytes + lruBytes + reservedInFlightBytes + size > effectiveMaxTotalBytes) {
                         false
                     } else {
@@ -592,6 +617,7 @@ class LocalFileMemoryCache(
                     }
                 }
             }
+        toRelease.forEach { it.release() }
 
         if (!reserved) {
             return
@@ -616,17 +642,19 @@ class LocalFileMemoryCache(
         path: Path,
         size: Long,
         lastMod: Long,
-        future: CompletableFuture<ByteArray?>,
+        future: CompletableFuture<SharedMemoryBlock?>,
         deadlineNanos: Long?,
         checkCancel: () -> Unit,
-    ): ByteArray? {
-        var loadedBytes: ByteArray? = null
+    ): SharedMemoryBlock? {
+        var committedBlock: SharedMemoryBlock? = null
         var reservationReleased = false
+        val arena = Arena.ofShared()
+        var arenaOwnedByEntry = false
         try {
-            val buffer = ByteArray(size.toInt())
-            var offset = 0
-            Files.newInputStream(path).use { input ->
-                while (offset < buffer.size) {
+            val segment = arena.allocate(size, 1L)
+            var offset = 0L
+            FileChannel.open(path, StandardOpenOption.READ).use { channel ->
+                while (offset < size) {
                     checkCancel()
                     if (shuttingDown.get()) {
                         future.complete(null)
@@ -637,33 +665,42 @@ class LocalFileMemoryCache(
                         future.complete(null)
                         return null
                     }
-                    val chunkLen = minOf(PREFETCH_CHUNK_BYTES, buffer.size - offset)
-                    val read = input.read(buffer, offset, chunkLen)
-                    if (read < 0) break
-                    offset += read
+                    val chunkLen = minOf(PREFETCH_CHUNK_BYTES.toLong(), size - offset)
+                    val sliceBuf = segment.asSlice(offset, chunkLen).asByteBuffer()
+                    while (sliceBuf.hasRemaining()) {
+                        val read = channel.read(sliceBuf)
+                        if (read < 0) break
+                    }
+                    if (sliceBuf.hasRemaining()) {
+                        offset += chunkLen - sliceBuf.remaining()
+                        break
+                    }
+                    offset += chunkLen
                 }
             }
 
-            if (offset != buffer.size) {
+            if (offset != size) {
                 log.warn(
                     "Truncated read while caching {} (expected {} bytes, got {}); discarding",
                     rawPath,
-                    buffer.size,
+                    size,
                     offset,
                 )
                 future.complete(null)
                 return null
             }
 
+            val block = SharedMemoryBlock(arena, segment, size)
             var stored = false
             var drained = false
+            val toRelease = mutableListOf<SharedMemoryBlock>()
             synchronized(cacheLock) {
                 reservedInFlightBytes = (reservedInFlightBytes - size).coerceAtLeast(0L)
                 reservationReleased = true
                 inFlight.remove(key, future)
 
                 if (!shuttingDown.get()) {
-                    evictUnpinnedLruUntilFitsLocked(size)
+                    evictUnpinnedLruUntilFitsLocked(size, toRelease)
                     if (pinnedBytes + lruBytes + reservedInFlightBytes + size <= effectiveMaxTotalBytes) {
                         val isStillPinned = key in pinnedKeys
                         val existing = entries.remove(key)
@@ -673,12 +710,13 @@ class LocalFileMemoryCache(
                             } else {
                                 lruBytes = (lruBytes - existing.length).coerceAtLeast(0L)
                             }
+                            toRelease.add(existing.block)
                         }
                         entries[key] =
                             CacheEntry(
                                 key = key,
                                 rawPath = rawPath,
-                                bytes = buffer,
+                                block = block,
                                 lastModifiedMillis = lastMod,
                                 length = size,
                                 pinned = isStillPinned,
@@ -689,17 +727,19 @@ class LocalFileMemoryCache(
                         } else {
                             lruBytes += size
                         }
-                        loadedBytes = buffer
+                        committedBlock = block
                         stored = true
+                        arenaOwnedByEntry = true
                     }
                 }
                 drained = pendingPrefetchQueue.isEmpty() && inFlight.isEmpty()
             }
-            future.complete(loadedBytes)
+            toRelease.forEach { it.release() }
+            future.complete(committedBlock)
             if (stored) {
                 scheduleGuildStateNotify(immediate = drained)
             }
-            return loadedBytes
+            return committedBlock
         } catch (t: kotlinx.coroutines.CancellationException) {
             future.complete(null)
             throw t
@@ -712,6 +752,9 @@ class LocalFileMemoryCache(
             future.complete(null)
             return null
         } finally {
+            if (!arenaOwnedByEntry) {
+                arena.close()
+            }
             var wakeWorker = false
             var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
             synchronized(cacheLock) {
@@ -768,9 +811,13 @@ class LocalFileMemoryCache(
     }
 
     /**
-     * Must be called while holding [cacheLock]. Evicts oldest unpinned LRU entries until [neededBytes] fits.
+     * Must be called while holding [cacheLock]. Evicts oldest unpinned LRU entries until [neededBytes] fits,
+     * appending evicted blocks to [toRelease] so their arenas are released outside [cacheLock].
      */
-    private fun evictUnpinnedLruUntilFitsLocked(neededBytes: Long) {
+    private fun evictUnpinnedLruUntilFitsLocked(
+        neededBytes: Long,
+        toRelease: MutableList<SharedMemoryBlock>,
+    ) {
         while (pinnedBytes + lruBytes + reservedInFlightBytes + neededBytes > effectiveMaxTotalBytes) {
             val oldestUnpinned =
                 entries.values
@@ -781,6 +828,7 @@ class LocalFileMemoryCache(
             entries.remove(oldestUnpinned.key)
             lruBytes = (lruBytes - oldestUnpinned.length).coerceAtLeast(0L)
             evictions.incrementAndGet()
+            toRelease.add(oldestUnpinned.block)
         }
     }
 
@@ -923,7 +971,7 @@ class LocalFileMemoryCache(
      * Evicts all unpinned LRU entries immediately without interrupting active playing/queued tracks.
      */
     fun clearLru(): CacheStatsDto {
-        var clearedAny = false
+        val toRelease = mutableListOf<SharedMemoryBlock>()
         synchronized(cacheLock) {
             val iter = entries.entries.iterator()
             while (iter.hasNext()) {
@@ -931,15 +979,16 @@ class LocalFileMemoryCache(
                 if (!entry.pinned) {
                     iter.remove()
                     evictions.incrementAndGet()
-                    clearedAny = true
+                    toRelease.add(entry.block)
                 }
             }
             lruBytes = 0L
             oversizedFiles.clear()
         }
+        toRelease.forEach { it.release() }
 
         val allGuildIds = queueSnapshotProvider?.invoke()?.keys ?: emptySet()
-        if (clearedAny && allGuildIds.isNotEmpty() && !shuttingDown.get()) {
+        if (toRelease.isNotEmpty() && allGuildIds.isNotEmpty() && !shuttingDown.get()) {
             guildStateNotifier?.invoke(allGuildIds)
         }
         return getStats(null)
@@ -956,11 +1005,13 @@ class LocalFileMemoryCache(
         prefetchScope.cancel()
         prefetchExecutor.shutdownNow()
         var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
+        val toRelease = mutableListOf<SharedMemoryBlock>()
         synchronized(cacheLock) {
             inFlight.values.forEach { it.complete(null) }
             inFlight.clear()
             pendingPrefetchQueue.clear()
             pendingPrefetchKeySet.clear()
+            entries.values.forEach { toRelease.add(it.block) }
             entries.clear()
             pinnedKeys.clear()
             oversizedFiles.clear()
@@ -969,12 +1020,12 @@ class LocalFileMemoryCache(
             reservedInFlightBytes = 0L
             waitersToComplete = completeDrainWaitersLocked()
         }
+        toRelease.forEach { it.release() }
         waitersToComplete.forEach { it.complete(Unit) }
     }
 
     companion object {
         const val BYTES_PER_MB: Long = 1024L * 1024L
-        const val MAX_ARRAY_BYTES: Long = Int.MAX_VALUE - 8L
         const val PREFETCH_CHUNK_BYTES: Int = 256 * 1024
         const val NOTIFY_DEBOUNCE_MS: Long = 500L
     }

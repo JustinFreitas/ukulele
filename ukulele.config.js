@@ -55,10 +55,11 @@ function resolveDynamicMemorySizing(ymlPath) {
   }
 
   const totalSystemRamMb = Math.floor(os.totalmem() / (1024 * 1024));
-  const hardwareMaxHeapMb = Math.max(1024, Math.floor(totalSystemRamMb * 0.65));
+  const hardwareMaxHeapMb = Math.max(512, Math.floor(totalSystemRamMb * 0.65));
   const requestedCacheMb = cacheEnabled ? maxTotalCacheMb : 0;
-  const heapMaxMb = Math.max(512, Math.min(requestedCacheMb + 2048, hardwareMaxHeapMb));
-  const pm2RestartMb = heapMaxMb + 2048;
+  // LocalFileMemoryCache lives off-heap in FFM MemorySegments, so JVM heap stays small (1024 MB).
+  const heapMaxMb = Math.min(1024, hardwareMaxHeapMb);
+  const pm2RestartMb = heapMaxMb + requestedCacheMb + 1024;
 
   return { heapMaxMb, pm2RestartMb };
 }

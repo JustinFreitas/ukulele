@@ -8,7 +8,6 @@ import dev.arbjerg.ukulele.config.BotProps
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -100,7 +99,7 @@ class LocalFileMemoryCacheTest {
         assertEquals(2, afterStopStats.lruCount)
 
         Thread.sleep(10L)
-        assertNotNull(c.getValidCachedBytesForProbe(f1)) // Refreshes f1 lastAccessedNanos; f2 is now oldest LRU
+        c.openCachedStreamForProbe(f1)?.use { } ?: error("Expected cached probe stream for f1") // Refreshes f1 lastAccessedNanos
 
         // Queue f3 (900 KB): 900 + 900 + 900 = 2.7 MB > 2.0 MB -> must evict oldest LRU (f2) BEFORE allocating f3!
         val t3 = dummyLocalTrack(f3, sm, c)
@@ -109,8 +108,8 @@ class LocalFileMemoryCacheTest {
 
         awaitCondition { c.trackCacheState(t3) == "MEMORY" }
 
-        assertNotNull(c.getValidCachedBytesForProbe(f1), "Newer LRU entry f1 should remain cached")
-        assertNull(c.getValidCachedBytesForProbe(f2), "Oldest LRU entry f2 should have been evicted")
+        c.openCachedStreamForProbe(f1)?.use { } ?: error("Newer LRU entry f1 should remain cached")
+        assertNull(c.openCachedStreamForProbe(f2), "Oldest LRU entry f2 should have been evicted")
         assertTrue(c.evictions.get() >= 1L)
         assertTrue(notifiedGuilds.contains(100L))
 
@@ -118,8 +117,8 @@ class LocalFileMemoryCacheTest {
         val afterClear = c.clearLru()
         assertEquals(1, afterClear.pinnedCount)
         assertEquals(0, afterClear.lruCount)
-        assertNull(c.getValidCachedBytesForProbe(f1))
-        assertNotNull(c.getValidCachedBytesForProbe(f3))
+        assertNull(c.openCachedStreamForProbe(f1))
+        c.openCachedStreamForProbe(f3)?.use { } ?: error("Pinned f3 should remain cached")
         sm.shutdown()
     }
 
@@ -158,20 +157,67 @@ class LocalFileMemoryCacheTest {
         c.reconcileAndPrefetch()
         awaitCondition { c.trackCacheState(t2) == "MEMORY" }
 
-        // Modify f2 on disk after unpinning -> getValidCachedBytesForProbe detects size/mtime change and invalidates
+        // Modify f2 on disk after unpinning -> openCachedStreamForProbe detects size/mtime change and invalidates
         activeQueue.set(emptyList())
         c.reconcileAndPrefetch()
         val updatedPayload = ByteArray(512 * 1024) { 0x55 }
         Files.write(f2.toPath(), updatedPayload)
         f2.setLastModified(System.currentTimeMillis() + 5000L)
 
-        assertNull(c.getValidCachedBytesForProbe(f2), "Modified file on disk must invalidate stale LRU entry")
+        assertNull(c.openCachedStreamForProbe(f2), "Modified file on disk must invalidate stale LRU entry")
 
         // Re-queueing loads fresh bytes
         activeQueue.set(listOf(t2))
         c.reconcileAndPrefetch()
         awaitCondition { c.trackCacheState(t2) == "MEMORY" }
-        assertArrayEquals(updatedPayload, c.getValidCachedBytesForProbe(f2))
+        val readBack = c.openCachedStreamForProbe(f2)!!.use { it.readAllBytes() }
+        assertArrayEquals(updatedPayload, readBack)
+        sm.shutdown()
+    }
+
+    @Test
+    fun `maxCachedFileBytes lifts 2GB ByteArray limit and concurrent eviction keeps open stream valid`(
+        @TempDir tempDir: Path,
+    ) {
+        val largeFileProps =
+            BotProps().apply {
+                cacheLocalFilesInMemory = true
+                maxCachedFileMb = 3072 // 3 GB (> Int.MAX_VALUE)
+                maxTotalCacheMb = 4096
+            }
+        val largeCache = LocalFileMemoryCache(largeFileProps, maxOsMemoryOverrideBytes = 16L * 1024L * 1024L * 1024L)
+        assertEquals(3072L * 1024L * 1024L, largeCache.maxCachedFileBytes)
+        largeCache.destroy()
+
+        val props =
+            BotProps().apply {
+                cacheLocalFilesInMemory = true
+                maxCachedFileMb = 5
+                maxTotalCacheMb = 1
+            }
+        val c = LocalFileMemoryCache(props)
+        cache = c
+        val sm = InMemoryLocalAudioSourceManager(c, props)
+
+        val payload = ByteArray(600 * 1024) { (it % 127).toByte() }
+        val f1 = tempDir.resolve("evict-safe.bin").toFile().apply { writeBytes(payload) }
+        val t1 = dummyLocalTrack(f1, sm, c)
+        val activeQueue = AtomicReference<List<AudioTrack>>(listOf(t1))
+        c.bindPlayerCallbacks(snapshotProvider = { mapOf(1L to activeQueue.get()) }, stateNotifier = {})
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(t1) == "MEMORY" }
+
+        // Open stream, then demote & evict via clearLru() while stream is still open
+        val (stream, source) = c.openPlaybackStream(f1)
+        assertEquals(PlaybackSource.MEMORY, source)
+        activeQueue.set(emptyList())
+        c.reconcileAndPrefetch()
+        c.clearLru()
+        assertEquals(0, c.getStats(emptyList()).lruCount)
+
+        // Stream must still read all bytes cleanly without Already closed IllegalStateException
+        val actual = stream.use { it.readAllBytes() }
+        assertArrayEquals(payload, actual)
         sm.shutdown()
     }
 }
