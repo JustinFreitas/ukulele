@@ -14,6 +14,7 @@ abstract class Command(
     vararg val aliases: String,
 ) {
     val log: Logger = LoggerFactory.getLogger(javaClass)
+    open val ephemeral: Boolean = false
 
     suspend fun invoke0(ctx: CommandContext) {
         try {

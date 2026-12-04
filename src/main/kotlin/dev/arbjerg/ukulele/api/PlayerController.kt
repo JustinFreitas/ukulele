@@ -1,12 +1,11 @@
 package dev.arbjerg.ukulele.api
 
-import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
-import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
-import com.sedmelluq.discord.lavaplayer.track.AudioPlaylist
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
+import dev.arbjerg.ukulele.audio.AudioLoadOutcome
 import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
+import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
 import dev.arbjerg.ukulele.audio.local.LocalPathInputUtils
 import dev.arbjerg.ukulele.command.QueueCommand
@@ -14,9 +13,11 @@ import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildPropertiesService
 import dev.arbjerg.ukulele.utils.TextUtils
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import net.dv8tion.jda.api.sharding.ShardManager
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.annotation.Autowired
@@ -28,7 +29,6 @@ import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.server.ResponseStatusException
-import kotlin.coroutines.resume
 
 @RestController
 @RequestMapping("/api")
@@ -186,12 +186,6 @@ class PlayerController
                     rawUrl.split("|")
                 }
 
-            val errors = mutableListOf<String>()
-
-            // Resolve every identifier first, accumulating the tracks, then add them to the queue in a
-            // single bulk operation (one queue insert + one websocket player-status update).
-            val accepted = mutableListOf<AudioTrack>()
-
             fun labelled(
                 track: AudioTrack,
                 queueLabel: String,
@@ -208,88 +202,81 @@ class PlayerController
                 return track
             }
 
-            identifiers.forEach { rawIdentifier ->
-                val trimmed = rawIdentifier.trim()
-                if (trimmed.isEmpty()) return@forEach
+            // Resolve every identifier concurrently (preserving input order), then add all tracks to the queue
+            // in a single bulk operation (one queue insert + one websocket player-status update).
+            val perItemResults =
+                coroutineScope {
+                    identifiers
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .map { trimmed ->
+                            async {
+                                val parsed = LocalPathInputUtils.parsePlayIdentifier(trimmed)
+                                val queueLabel = parsed?.queueLabel ?: ""
+                                val source = parsed?.source ?: LocalPathInputUtils.stripWrappingQuotesAndAngles(trimmed)
+                                val startOffsetMs = parsed?.startOffsetMs
+                                val itemAccepted = mutableListOf<AudioTrack>()
+                                val itemErrors = mutableListOf<String>()
 
-                val parsed = LocalPathInputUtils.parsePlayIdentifier(trimmed)
-                val queueLabel = parsed?.queueLabel ?: ""
-                val source = parsed?.source ?: LocalPathInputUtils.stripWrappingQuotesAndAngles(trimmed)
-                val startOffsetMs = parsed?.startOffsetMs
-
-                if (source.isNotEmpty()) {
-                    val denial =
-                        LocalPathInputUtils.checkPathAccess(
-                            source = source,
-                            botProps = botProps,
-                            isDiscordInvoker = false,
-                            invokerId = null,
-                        )
-                    if (denial != null) {
-                        log.warn("Denied play source '{}': {}", source, denial)
-                        errors.add(denial)
-                        return@forEach
-                    }
-
-                    val loaded =
-                        kotlinx.coroutines.withTimeoutOrNull(45_000L) {
-                            suspendCancellableCoroutine<Unit> { cont ->
-                                apm.loadItemOrdered(
-                                    player,
-                                    source,
-                                    object : AudioLoadResultHandler {
-                                        override fun trackLoaded(track: AudioTrack) {
-                                            if (cont.isActive) {
-                                                accepted.add(labelled(track, queueLabel, startOffsetMs))
-                                                cont.resume(Unit)
+                                if (source.isNotEmpty()) {
+                                    val denial =
+                                        LocalPathInputUtils.checkPathAccess(
+                                            source = source,
+                                            botProps = botProps,
+                                            isDiscordInvoker = false,
+                                            invokerId = null,
+                                        )
+                                    if (denial != null) {
+                                        log.warn("Denied play source '{}': {}", source, denial)
+                                        itemErrors.add(denial)
+                                    } else {
+                                        when (val outcome = apm.awaitLoadItem(source = source, orderingKey = source)) {
+                                            is AudioLoadOutcome.Track -> {
+                                                itemAccepted.add(labelled(outcome.track, queueLabel, startOffsetMs))
                                             }
-                                        }
 
-                                        override fun playlistLoaded(playlist: AudioPlaylist) {
-                                            if (cont.isActive) {
+                                            is AudioLoadOutcome.Playlist -> {
+                                                val playlist = outcome.playlist
                                                 if (playlist.isSearchResult) {
                                                     playlist.tracks.firstOrNull()?.let {
-                                                        accepted.add(labelled(it, queueLabel, startOffsetMs))
+                                                        itemAccepted.add(labelled(it, queueLabel, startOffsetMs))
                                                     }
                                                 } else {
                                                     playlist.tracks.forEach {
-                                                        accepted.add(labelled(it, queueLabel, null))
+                                                        itemAccepted.add(labelled(it, queueLabel, null))
                                                     }
                                                 }
-                                                cont.resume(Unit)
                                             }
-                                        }
 
-                                        override fun noMatches() {
-                                            if (cont.isActive) {
+                                            AudioLoadOutcome.NoMatch -> {
                                                 log.warn("No matches found for source: {}", source)
-                                                errors.add("Nothing found for '${TextUtils.truncate(source, 120)}'")
-                                                cont.resume(Unit)
+                                                itemErrors.add("Nothing found for '${TextUtils.truncate(source, 120)}'")
                                             }
-                                        }
 
-                                        override fun loadFailed(exception: FriendlyException) {
-                                            if (cont.isActive) {
-                                                log.error("Load failed for source: {}", source, exception)
-                                                errors.add(
+                                            is AudioLoadOutcome.Failed -> {
+                                                log.error("Load failed for source: {}", source, outcome.exception)
+                                                itemErrors.add(
                                                     "Failed to load '${TextUtils.truncate(
                                                         source,
                                                         100,
-                                                    )}': ${TextUtils.truncate(exception.message ?: "Unknown error", 150)}",
+                                                    )}': ${TextUtils.truncate(outcome.exception?.message ?: "Unknown error", 150)}",
                                                 )
-                                                cont.resume(Unit)
+                                            }
+
+                                            AudioLoadOutcome.TimedOut -> {
+                                                log.warn("Timed out loading source: {}", source)
+                                                itemErrors.add("Timed out loading '${TextUtils.truncate(source, 120)}'")
                                             }
                                         }
-                                    },
-                                )
+                                    }
+                                }
+                                itemAccepted to itemErrors
                             }
-                        }
-                    if (loaded == null) {
-                        log.warn("Timed out loading source: {}", source)
-                        errors.add("Timed out loading '${TextUtils.truncate(source, 120)}'")
-                    }
+                        }.awaitAll()
                 }
-            }
+
+            val accepted = perItemResults.flatMap { it.first }
+            val errors = perItemResults.flatMap { it.second }
 
             if (accepted.isNotEmpty()) {
                 player.add(*accepted.toTypedArray())

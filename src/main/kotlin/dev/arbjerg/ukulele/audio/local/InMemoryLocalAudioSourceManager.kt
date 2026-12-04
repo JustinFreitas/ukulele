@@ -30,9 +30,9 @@ import java.util.EnumSet
 import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Local audio source manager supporting:
@@ -47,13 +47,11 @@ class InMemoryLocalAudioSourceManager(
 ) : LocalAudioSourceManager(containerRegistry) {
     private val log = LoggerFactory.getLogger(InMemoryLocalAudioSourceManager::class.java)
     private val shuttingDown = AtomicBoolean(false)
-    private val probeThreadCounter = AtomicInteger(0)
+    private val probeSemaphore = Semaphore(FOLDER_PROBE_THREADS)
     private val folderProbeExecutor =
-        Executors.newFixedThreadPool(FOLDER_PROBE_THREADS) { runnable ->
-            Thread(runnable, "ukulele-folder-probe-${probeThreadCounter.incrementAndGet()}").apply {
-                isDaemon = true
-            }
-        }
+        Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("ukulele-folder-probe-", 0).factory(),
+        )
 
     override fun loadItem(
         manager: AudioPlayerManager,
@@ -216,15 +214,23 @@ class InMemoryLocalAudioSourceManager(
                     if (shuttingDown.get() || System.nanoTime() > deadlineNanos) {
                         return@Callable null
                     }
-                    val candidateFile = candidatePath.toFile()
+                    probeSemaphore.acquire()
                     try {
-                        val ref = AudioReference(candidateFile.path, null)
-                        val result = detectContainerForLocalFile(ref, candidateFile)
-                        val item = handleLoadResult(result)
-                        item as? AudioTrack
-                    } catch (e: Exception) {
-                        log.warn("Skipping unreadable or unsupported file in folder scan {}: {}", candidateFile.path, e.message)
-                        null
+                        if (shuttingDown.get() || System.nanoTime() > deadlineNanos) {
+                            return@Callable null
+                        }
+                        val candidateFile = candidatePath.toFile()
+                        try {
+                            val ref = AudioReference(candidateFile.path, null)
+                            val result = detectContainerForLocalFile(ref, candidateFile)
+                            val item = handleLoadResult(result)
+                            item as? AudioTrack
+                        } catch (e: Exception) {
+                            log.warn("Skipping unreadable or unsupported file in folder scan {}: {}", candidateFile.path, e.message)
+                            null
+                        }
+                    } finally {
+                        probeSemaphore.release()
                     }
                 }
             }

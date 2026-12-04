@@ -31,7 +31,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run Dependency Scan
-        run: ./gradlew dependencyUpdates --no-daemon
+        run: ./gradlew dependencyUpdates --no-configuration-cache --no-daemon
 
       - name: Run Dependency Update Script
         id: run-script

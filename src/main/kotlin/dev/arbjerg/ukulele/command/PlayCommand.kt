@@ -1,22 +1,22 @@
 package dev.arbjerg.ukulele.command
 
-import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
-import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
-import com.sedmelluq.discord.lavaplayer.track.AudioPlaylist
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
+import dev.arbjerg.ukulele.audio.AudioLoadOutcome
 import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
+import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalPathInputUtils
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.jda.Command
 import dev.arbjerg.ukulele.jda.CommandContext
 import dev.arbjerg.ukulele.utils.TextUtils
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import net.dv8tion.jda.api.Permission
 import org.springframework.stereotype.Component
-import kotlin.coroutines.resume
 
 @Component
 class PlayCommand(
@@ -37,122 +37,90 @@ class PlayCommand(
                 argumentText.split(PIPE_CHAR)
             }
 
-        // Resolve every identifier first, accumulating the tracks, then add them all to the queue in
-        // a single bulk operation (one queue insert, one state publish, one summary message).
+        // Resolve every identifier concurrently (preserving input order), then add all tracks to the queue
+        // in a single bulk operation (one queue insert, one state publish, one summary message).
+        val perItemResults =
+            coroutineScope {
+                identifiers
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .map { identifier ->
+                        async {
+                            resolveIdentifier(identifier)
+                        }
+                    }.awaitAll()
+            }
+
         val accepted = mutableListOf<AudioTrack>()
         var filteredCount = 0
         val failures = mutableListOf<String>()
-
-        for (rawIdentifier in identifiers) {
-            val identifier = rawIdentifier.trim()
-            if (identifier.isEmpty()) continue
-            val parsed = LocalPathInputUtils.parsePlayIdentifier(identifier) ?: continue
-
-            val queueLabel = parsed.queueLabel
-            val source = parsed.source
-            val startOffsetMs = parsed.startOffsetMs
-
-            // Configured default playlist comes from trusted ukulele.yml; direct Discord args enforce invoker check.
-            val denial =
-                LocalPathInputUtils.checkPathAccess(
-                    source = source,
-                    botProps = botProps,
-                    isDiscordInvoker = !usingConfiguredDefaultPlaylist,
-                    invokerId = invoker.id,
-                )
-            if (denial != null) {
-                failures.add(denial)
-                continue
-            }
-
-            awaitLoad(source) { item ->
-                when (item) {
-                    is AudioTrack -> {
-                        collect(item, queueLabel, startOffsetMs, accepted) { filteredCount++ }
-                    }
-
-                    is AudioPlaylist -> {
-                        if (item.isSearchResult) {
-                            item.tracks.firstOrNull()?.let { collect(it, queueLabel, startOffsetMs, accepted) { filteredCount++ } }
-                        } else {
-                            item.tracks.forEach { collect(it, queueLabel, null, accepted) { filteredCount++ } }
-                        }
-                    }
-
-                    LoadOutcome.NoMatch -> {
-                        failures.add("Nothing found for “${TextUtils.truncate(identifier, 120)}”")
-                    }
-
-                    is LoadOutcome.Failed -> {
-                        failures.add(item.message)
-                    }
-                }
-            }
+        for (result in perItemResults) {
+            accepted.addAll(result.accepted)
+            filteredCount += result.filteredCount
+            failures.addAll(result.failures)
         }
 
         replySummary(accepted, filteredCount, failures)
     }
 
-    /** Marker outcomes for [awaitLoad] alongside the lavaplayer AudioTrack / AudioPlaylist results. */
-    private sealed interface LoadOutcome {
-        object NoMatch : LoadOutcome
+    private data class IdentifierLoadResult(
+        val accepted: List<AudioTrack> = emptyList(),
+        val filteredCount: Int = 0,
+        val failures: List<String> = emptyList(),
+    )
 
-        data class Failed(
-            val message: String,
-        ) : LoadOutcome
-    }
+    private suspend fun CommandContext.resolveIdentifier(identifier: String): IdentifierLoadResult {
+        val parsed = LocalPathInputUtils.parsePlayIdentifier(identifier) ?: return IdentifierLoadResult()
+        val queueLabel = parsed.queueLabel
+        val source = parsed.source
+        val startOffsetMs = parsed.startOffsetMs
 
-    /** Suspends until the given source resolves, invoking [onResult] with the AudioTrack, AudioPlaylist, or a LoadOutcome. */
-    private suspend fun CommandContext.awaitLoad(
-        source: String,
-        onResult: (Any) -> Unit,
-    ) {
-        val loaded =
-            kotlinx.coroutines.withTimeoutOrNull(45_000L) {
-                suspendCancellableCoroutine { cont ->
-                    apm.loadItemOrdered(
-                        player,
-                        source,
-                        object : AudioLoadResultHandler {
-                            override fun trackLoaded(track: AudioTrack) {
-                                if (cont.isActive) {
-                                    onResult(track)
-                                    cont.resume(Unit)
-                                }
-                            }
+        // Configured default playlist comes from trusted ukulele.yml; direct Discord args enforce invoker check.
+        val denial =
+            LocalPathInputUtils.checkPathAccess(
+                source = source,
+                botProps = botProps,
+                isDiscordInvoker = !argumentText.trim().isEmpty(),
+                invokerId = invoker.id,
+            )
+        if (denial != null) {
+            return IdentifierLoadResult(failures = listOf(denial))
+        }
 
-                            override fun playlistLoaded(playlist: AudioPlaylist) {
-                                if (cont.isActive) {
-                                    onResult(playlist)
-                                    cont.resume(Unit)
-                                }
-                            }
+        val accepted = mutableListOf<AudioTrack>()
+        var filteredCount = 0
+        val failures = mutableListOf<String>()
 
-                            override fun noMatches() {
-                                if (cont.isActive) {
-                                    onResult(LoadOutcome.NoMatch)
-                                    cont.resume(Unit)
-                                }
-                            }
+        when (val outcome = apm.awaitLoadItem(source = source, orderingKey = source)) {
+            is AudioLoadOutcome.Track -> {
+                collect(outcome.track, queueLabel, startOffsetMs, accepted) { filteredCount++ }
+            }
 
-                            override fun loadFailed(exception: FriendlyException) {
-                                if (cont.isActive) {
-                                    command.log.error("Handled exception occurred", exception)
-                                    onResult(
-                                        LoadOutcome.Failed(
-                                            "An exception occurred!\n`${TextUtils.truncate(exception.message ?: "Unknown error", 200)}`",
-                                        ),
-                                    )
-                                    cont.resume(Unit)
-                                }
-                            }
-                        },
-                    )
+            is AudioLoadOutcome.Playlist -> {
+                val playlist = outcome.playlist
+                if (playlist.isSearchResult) {
+                    playlist.tracks.firstOrNull()?.let { collect(it, queueLabel, startOffsetMs, accepted) { filteredCount++ } }
+                } else {
+                    playlist.tracks.forEach { collect(it, queueLabel, null, accepted) { filteredCount++ } }
                 }
             }
-        if (loaded == null) {
-            onResult(LoadOutcome.Failed("Timed out loading `${TextUtils.truncate(source, 120)}`"))
+
+            AudioLoadOutcome.NoMatch -> {
+                failures.add("Nothing found for “${TextUtils.truncate(identifier, 120)}”")
+            }
+
+            is AudioLoadOutcome.Failed -> {
+                val ex = outcome.exception
+                command.log.error("Handled exception occurred", ex)
+                failures.add("An exception occurred!\n`${TextUtils.truncate(ex?.message ?: "Unknown error", 200)}`")
+            }
+
+            AudioLoadOutcome.TimedOut -> {
+                failures.add("Timed out loading `${TextUtils.truncate(source, 120)}`")
+            }
         }
+
+        return IdentifierLoadResult(accepted = accepted, filteredCount = filteredCount, failures = failures)
     }
 
     /** Applies the optional queue label, then either collects the track or counts it as duration-filtered. */

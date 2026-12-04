@@ -16,6 +16,7 @@ import dev.arbjerg.ukulele.command.NowPlayingCommand
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildProperties
 import dev.arbjerg.ukulele.data.GuildPropertiesService
+import dev.arbjerg.ukulele.utils.TextUtils
 import net.dv8tion.jda.api.audio.AudioSendHandler
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel
 import org.slf4j.Logger
@@ -747,7 +748,7 @@ class Player(
     ) {
         cancelPendingSkip()
         cancelPendingSeek()
-        if (endReason.mayStartNext) {
+        if (endReason == AudioTrackEndReason.FINISHED) {
             if (repeatTrack) {
                 val clone = track.cloneWithUserData()
                 naturalRepeatTrack = clone
@@ -793,7 +794,10 @@ class Player(
         track: AudioTrack,
         exception: FriendlyException,
     ) {
-        log.error("Track exception", exception)
+        log.error("Track exception for {}", track.info?.title ?: track.identifier, exception)
+        val title = TextUtils.truncate(track.info?.title ?: track.identifier, 100)
+        val detail = TextUtils.truncate(exception.message ?: "Unknown error", 200)
+        lastChannel?.sendMessage("Playback error on **$title**: `$detail`")?.queue()
     }
 
     override fun onTrackStuck(
@@ -801,7 +805,10 @@ class Player(
         track: AudioTrack,
         thresholdMs: Long,
     ) {
-        log.error("Track $track got stuck!")
+        log.error("Track {} got stuck after {} ms; skipping", track, thresholdMs)
+        val title = TextUtils.truncate(track.info?.title ?: track.identifier, 100)
+        lastChannel?.sendMessage("Track **$title** got stuck and was skipped.")?.queue()
+        player.stopTrack()
     }
 
     fun destroy() {

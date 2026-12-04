@@ -1,6 +1,8 @@
 package dev.arbjerg.ukulele.jda
 
 import dev.arbjerg.ukulele.audio.PlayerRegistry
+import io.micrometer.core.instrument.Counter
+import io.micrometer.core.instrument.MeterRegistry
 import net.dv8tion.jda.api.entities.channel.ChannelType
 import net.dv8tion.jda.api.events.StatusChangeEvent
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent
@@ -10,6 +12,7 @@ import net.dv8tion.jda.api.events.session.ReadyEvent
 import net.dv8tion.jda.api.hooks.ListenerAdapter
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.util.concurrent.atomic.AtomicBoolean
@@ -18,9 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 class EventHandler(
     @param:Lazy private val commandManager: CommandManager,
     private val playerRegistry: PlayerRegistry,
+    @Autowired(required = false) meterRegistry: MeterRegistry? = null,
 ) : ListenerAdapter() {
     private val log: Logger = LoggerFactory.getLogger(EventHandler::class.java)
     private val commandsRegistered = AtomicBoolean(false)
+    private val voiceDisconnectedCounter: Counter? = meterRegistry?.counter("ukulele.voice.disconnected")
+    private val voiceBounceResumedCounter: Counter? = meterRegistry?.counter("ukulele.voice.bounce.resumed")
 
     override fun onReady(event: ReadyEvent) {
         log.info("Shard ${event.jda.shardInfo.shardId} is ready")
@@ -45,7 +51,8 @@ class EventHandler(
 
         // Acknowledge within Discord's 3s window; replies then go through the interaction hook.
         // /play loads tracks asynchronously, so a deferred reply is required.
-        event.deferReply().queue()
+        val isEphemeral = commandManager[event.name]?.ephemeral == true
+        event.deferReply(isEphemeral).queue()
         commandManager.onSlash(event)
     }
 
@@ -65,6 +72,7 @@ class EventHandler(
             val joined = event.channelJoined
             if (joined == null) {
                 log.info("Bot was disconnected from voice channel in guild {}", event.guild.name)
+                voiceDisconnectedCounter?.increment()
                 playerRegistry.getExisting(event.guild.idLong)?.pauseOnVoiceDisconnect()
                 return
             }
@@ -77,6 +85,7 @@ class EventHandler(
             }
 
             if (player.resumeIfVoiceBounce()) {
+                voiceBounceResumedCounter?.increment()
                 if (event.guild.audioManager.sendingHandler !== player) {
                     event.guild.audioManager.sendingHandler = player
                 }
@@ -95,6 +104,7 @@ class EventHandler(
             val hasHumans = connectedChannel.members.any { !it.user.isBot }
             if (!hasHumans) {
                 log.info("Voice channel {} became empty in guild {}, pausing and disconnecting", connectedChannel.name, event.guild.name)
+                voiceDisconnectedCounter?.increment()
                 playerRegistry.getExisting(event.guild.idLong)?.pause()
                 event.guild.audioManager.closeAudioConnection()
             }

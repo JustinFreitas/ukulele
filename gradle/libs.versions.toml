@@ -90,6 +90,5 @@ byte-buddy-agent = { group = "net.bytebuddy", name = "byte-buddy-agent", version
 springboot = { id = "org.springframework.boot", version.ref = "springBoot" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 kotlin-spring = { id = "org.jetbrains.kotlin.plugin.spring", version.ref = "kotlin" }
-flyway = { id = "org.flywaydb.flyway", version.ref = "flyway" }
 benmanes = { id = "io.github.ben-manes.versions", version.ref = "benManesVersions" }
 ktlint = { id = "org.jlleitschuh.gradle.ktlint", version.ref = "ktlint" }

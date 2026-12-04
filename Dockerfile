@@ -1,7 +1,7 @@
 # --- Build Stage ---
 FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk-resolute AS builder
 WORKDIR /app
-COPY gradlew settings.gradle.kts build.gradle.kts ./
+COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties ./
 COPY gradle gradle
 RUN tr -d '\r' < gradlew > gradlew-lf && chmod +x gradlew-lf
 RUN --mount=type=cache,target=/root/.gradle/caches \

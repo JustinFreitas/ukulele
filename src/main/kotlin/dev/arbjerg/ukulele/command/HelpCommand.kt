@@ -9,6 +9,8 @@ import org.springframework.stereotype.Component
 
 @Component
 class HelpCommand : Command("help", "h", "?") {
+    override val ephemeral: Boolean = true
+
     override suspend fun CommandContext.invoke() {
         if (argumentText.isNotBlank()) {
             replyHelp(beans.commandManager[argumentText.trim()] ?: command)

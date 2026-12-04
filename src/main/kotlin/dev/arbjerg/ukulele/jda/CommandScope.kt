@@ -3,12 +3,13 @@ package dev.arbjerg.ukulele.jda
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.stereotype.Component
+import java.util.concurrent.Executors
 
 /**
  * Lifecycle-managed coroutine scope for command invocations.
@@ -28,10 +29,17 @@ class CommandScope :
             log.error("Unhandled exception in command coroutine", throwable)
         }
 
+    private val virtualExecutor =
+        Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("ukulele-cmd-", 0).factory(),
+        )
+    private val virtualDispatcher = virtualExecutor.asCoroutineDispatcher()
+
     override val coroutineContext =
-        SupervisorJob() + Dispatchers.Default + CoroutineName("ukulele-commands") + exceptionHandler
+        SupervisorJob() + virtualDispatcher + CoroutineName("ukulele-commands") + exceptionHandler
 
     override fun destroy() {
         cancel("CommandScope is shutting down")
+        virtualDispatcher.close()
     }
 }

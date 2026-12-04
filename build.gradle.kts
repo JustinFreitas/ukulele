@@ -1,13 +1,10 @@
 import org.springframework.boot.gradle.tasks.bundling.BootJar
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 plugins {
     java
     alias(libs.plugins.springboot)
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.spring)
-    alias(libs.plugins.flyway)
     alias(libs.plugins.benmanes)
     alias(libs.plugins.ktlint)
 }
@@ -31,7 +28,7 @@ kotlin {
 }
 
 group = "dev.arbjerg"
-version = "2.29.9"
+version = "2.29.10"
 
 repositories {
     mavenLocal()
@@ -182,9 +179,6 @@ dependencies {
     testImplementation(libs.springboot.starter.test) {
         exclude(group = "org.junit.vintage", module = "junit-vintage-engine")
     }
-
-    // https://mvnrepository.com/artifact/org.junit.jupiter/junit-jupiter
-    testImplementation(libs.junit.jupiter)
 }
 
 val mockitoAgent = configurations.create("mockitoAgent")
@@ -207,21 +201,16 @@ tasks.withType<BootJar> {
     archiveFileName.set("ukulele.jar")
     duplicatesStrategy = DuplicatesStrategy.INCLUDE
     classpath(tasks.jar.get().archiveFile)
-    val outputJar = archiveFile
-    val rootJar = layout.projectDirectory.file("ukulele.jar")
-    doLast {
-        // copies the jar into a place where the Dockerfile can find it easily (and users maybe too)
-        Files.copy(
-            outputJar.get().asFile.toPath(),
-            rootJar.asFile.toPath(),
-            StandardCopyOption.REPLACE_EXISTING,
-        )
-    }
 }
 
 tasks.withType<Test> {
     useJUnitPlatform()
-    jvmArgs("-javaagent:${mockitoAgent.asPath}", "-XX:+EnableDynamicAgentLoading", "-Xshare:off")
+    jvmArgs(
+        "--enable-native-access=ALL-UNNAMED",
+        "-javaagent:${mockitoAgent.asPath}",
+        "-XX:+EnableDynamicAgentLoading",
+        "-Xshare:off",
+    )
 }
 
 tasks.withType<org.springframework.boot.gradle.tasks.run.BootRun> {
