@@ -1,5 +1,6 @@
 package dev.arbjerg.ukulele
 
+import dev.arbjerg.ukulele.config.WindowsProcessPriority
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.context.properties.ConfigurationPropertiesScan
 import org.springframework.boot.runApplication
@@ -20,6 +21,7 @@ fun main(args: Array<String>) {
 
     System.setProperty("spring.config.name", "ukulele")
     System.setProperty("spring.config.title", "ukulele")
+    WindowsProcessPriority.elevateToAboveNormal()
     val context = runApplication<UkuleleApplication>(*args)
     val botProps = context.getBean(dev.arbjerg.ukulele.config.BotProps::class.java)
     val log = org.slf4j.LoggerFactory.getLogger(UkuleleApplication::class.java)

@@ -27,6 +27,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Matcher
 import java.util.regex.Pattern
@@ -144,6 +145,8 @@ class Player(
     private var suppressStartOffsetFor: AudioTrack? = null
 
     private val playLock = Any()
+    private val voiceDisconnectAutoPausedAtMs = AtomicLong(0L)
+    internal var clockMillis: () -> Long = System::currentTimeMillis
 
     // Virtual volume (0-1000); scaled into the real min..max range by scaleVolume
     @Volatile
@@ -352,6 +355,7 @@ class Player(
         var started = false
         synchronized(playLock) {
             if (player.playingTrack == null) {
+                clearVoiceDisconnectAutoPause()
                 // take() can return null if a concurrent stop()/skip() drained the queue between the
                 // playingTrack check and here, so guard rather than force-unwrap.
                 val next = queue.take()
@@ -438,6 +442,7 @@ class Player(
     }
 
     fun pause() {
+        clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         val pending = cancelPendingSeek()
         if (pending != null && player.playingTrack === pending.track) {
@@ -448,7 +453,44 @@ class Player(
         publishState()
     }
 
+    /**
+     * Pauses playback due to an unexpected bot voice disconnect, recording a timestamp so a
+     * transient voice bounce (rejoin within [VOICE_BOUNCE_WINDOW_MS]) can auto-resume.
+     * Manual pauses and idle players do not arm auto-resume.
+     */
+    fun pauseOnVoiceDisconnect() {
+        val shouldMarkAutoPause = !player.isPaused && player.playingTrack != null
+        pause()
+        if (shouldMarkAutoPause) {
+            voiceDisconnectAutoPausedAtMs.set(clockMillis())
+        }
+    }
+
+    /** Clears any pending transient voice-disconnect auto-pause marker. */
+    fun clearVoiceDisconnectAutoPause() {
+        voiceDisconnectAutoPausedAtMs.set(0L)
+    }
+
+    /**
+     * Resumes playback if the player was auto-paused by a voice disconnect within [bounceWindowMs]
+     * and still has an active track. Always consumes the pending marker.
+     *
+     * @return true if playback was resumed, false otherwise.
+     */
+    fun resumeIfVoiceBounce(bounceWindowMs: Long = VOICE_BOUNCE_WINDOW_MS): Boolean {
+        val pausedAt = voiceDisconnectAutoPausedAtMs.getAndSet(0L)
+        if (pausedAt <= 0L) return false
+        val elapsedMs = clockMillis() - pausedAt
+        if (elapsedMs < 0L || elapsedMs > bounceWindowMs) return false
+        if (player.playingTrack == null) return false
+        if (player.isPaused) {
+            resume()
+        }
+        return true
+    }
+
     fun resume() {
+        clearVoiceDisconnectAutoPause()
         player.isPaused = false
         publishState()
     }
@@ -460,6 +502,7 @@ class Player(
     }
 
     fun stop() {
+        clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         cancelPendingSeek()
         pendingLabelVolume = null
@@ -563,6 +606,7 @@ class Player(
         player: AudioPlayer,
         track: AudioTrack,
     ) {
+        clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         cancelPendingSeek()
         if (beans.botProps.announceTracks) {
@@ -761,6 +805,7 @@ class Player(
     }
 
     fun destroy() {
+        clearVoiceDisconnectAutoPause()
         cancelPendingSkip()
         cancelPendingSeek()
         skipFadeScheduler.shutdownNow()
@@ -784,4 +829,8 @@ class Player(
     }
 
     override fun isOpus(): Boolean = frame.format is OpusAudioDataFormat
+
+    companion object {
+        const val VOICE_BOUNCE_WINDOW_MS = 15_000L
+    }
 }

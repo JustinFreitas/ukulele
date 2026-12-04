@@ -61,10 +61,31 @@ class EventHandler(
     override fun onGuildVoiceUpdate(event: GuildVoiceUpdateEvent) {
         val self = event.guild.selfMember
 
-        // If the bot itself was disconnected
-        if (event.member == self && event.channelJoined == null) {
-            log.info("Bot was disconnected from voice channel in guild {}", event.guild.name)
-            playerRegistry.getExisting(event.guild.idLong)?.pause()
+        if (event.member == self) {
+            val joined = event.channelJoined
+            if (joined == null) {
+                log.info("Bot was disconnected from voice channel in guild {}", event.guild.name)
+                playerRegistry.getExisting(event.guild.idLong)?.pauseOnVoiceDisconnect()
+                return
+            }
+
+            val player = playerRegistry.getExisting(event.guild.idLong) ?: return
+            val hasHumans = joined.members.any { !it.user.isBot }
+            if (!hasHumans) {
+                player.clearVoiceDisconnectAutoPause()
+                return
+            }
+
+            if (player.resumeIfVoiceBounce()) {
+                if (event.guild.audioManager.sendingHandler !== player) {
+                    event.guild.audioManager.sendingHandler = player
+                }
+                log.info(
+                    "Bot rejoined voice channel {} in guild {} within bounce window, resuming playback",
+                    joined.name,
+                    event.guild.name,
+                )
+            }
             return
         }
 
