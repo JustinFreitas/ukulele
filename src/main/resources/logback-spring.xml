@@ -12,4 +12,7 @@
 
     <!-- Optional: Suppress JDA cache warnings if any remain -->
     <logger name="net.dv8tion.jda.api.JDA" level="INFO"/>
+
+    <!-- Surface voice gateway close codes/reasons if a voice connection drops -->
+    <logger name="net.dv8tion.jda.internal.audio.AudioWebSocket" level="DEBUG"/>
 </configuration>
