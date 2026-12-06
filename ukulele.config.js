@@ -65,9 +65,6 @@ function resolveDynamicMemorySizing(ymlPath) {
 }
 
 const { heapMaxMb, pm2RestartMb } = resolveDynamicMemorySizing(path.join(__dirname, "ukulele.yml"));
-const pm2LogsDir = path.join(os.homedir(), ".pm2", "logs");
-fs.mkdirSync(pm2LogsDir, { recursive: true });
-const jfrPath = path.join(pm2LogsDir, "ukulele.jfr").replace(/\\/g, "/");
 
 module.exports = {
   apps : [{
@@ -86,7 +83,12 @@ module.exports = {
     // to reduce heap footprint and improve CPU cache locality alongside Generational ZGC.
     // ZGC provides sub-millisecond GC pauses to eliminate Lavaplayer audio buffer underruns,
     // and ZUncommitDelay=60 returns evicted cache pages back to Windows after 60s.
-    interpreter_args: `--enable-native-access=ALL-UNNAMED -XX:+UseCompactObjectHeaders -XX:+UseZGC -XX:ZUncommitDelay=60 -XX:FlightRecorderOptions=memorysize=16m -XX:StartFlightRecording=disk=false,dumponexit=true,filename=${jfrPath} -Xms64m -Xmx${heapMaxMb}m -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=256m -Djava.io.tmpdir=C:/Users/justi/AppData/Local/Temp -jar`,
+    // Always-on disk=false JFR was disabled because it caused ~15-20 MB/hr idle native commit growth on Windows.
+    // To profile on demand when troubleshooting:
+    //   jcmd <pid> JFR.start name=ukulele settings=profile
+    //   jcmd <pid> JFR.dump name=ukulele filename=C:/Users/justi/.pm2/logs/ukulele.jfr
+    //   jcmd <pid> JFR.stop name=ukulele
+    interpreter_args: `--enable-native-access=ALL-UNNAMED -XX:+UseCompactObjectHeaders -XX:+UseZGC -XX:ZUncommitDelay=60 -Xms64m -Xmx${heapMaxMb}m -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=256m -Djava.io.tmpdir=C:/Users/justi/AppData/Local/Temp -jar`,
     max_memory_restart: `${pm2RestartMb}M`,
     autorestart: true,          // pm2 owns the JVM PID, so crash-restart works
     min_uptime: "10s",
