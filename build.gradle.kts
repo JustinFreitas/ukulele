@@ -28,7 +28,7 @@ kotlin {
 }
 
 group = "dev.arbjerg"
-version = "2.30.4"
+version = "2.30.5"
 
 repositories {
     mavenLocal()
@@ -37,12 +37,30 @@ repositories {
     maven {
         name = "arbjergDevReleases"
         url = uri("https://maven.lavalink.dev/releases")
+        mavenContent {
+            releasesOnly()
+        }
+        content {
+            includeGroupByRegex("dev\\.(arbjerg|lavalink).*")
+            includeGroup("club.minnced")
+        }
     }
     maven {
         name = "arbjergDevSnapshots"
         url = uri("https://maven.lavalink.dev/snapshots")
+        mavenContent {
+            snapshotsOnly()
+        }
+        content {
+            includeGroup("dev.arbjerg")
+        }
     }
-    maven { url = uri("https://jitpack.io") }
+    maven {
+        url = uri("https://jitpack.io")
+        content {
+            includeGroupByRegex("com\\.github\\..*")
+        }
+    }
 }
 
 // Local-dev override: if the fork jars are installed to the local .m2, resolve against them instead of
