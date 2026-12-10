@@ -79,7 +79,9 @@ class JdaConfig {
                 .setActivity(activity)
                 .setStatus(OnlineStatus.ONLINE)
 
-        return builder.build()
+        // Skip opening Discord gateway connections during Spring Boot AOT/CDS training runs.
+        val login = System.getProperty("spring.context.exit") != "onRefresh"
+        return builder.build(login)
     }
 
     @Component
