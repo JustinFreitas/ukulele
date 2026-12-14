@@ -9,6 +9,9 @@ import dev.arbjerg.ukulele.data.GuildPropertiesRepository
 import dev.arbjerg.ukulele.data.GuildPropertiesService
 import kotlinx.coroutines.runBlocking
 import net.dv8tion.jda.api.entities.Guild
+import net.dv8tion.jda.api.entities.GuildVoiceState
+import net.dv8tion.jda.api.entities.Member
+import net.dv8tion.jda.api.entities.User
 import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel
 import net.dv8tion.jda.api.managers.AudioManager
 import net.dv8tion.jda.api.sharding.ShardManager
@@ -21,6 +24,8 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import org.springframework.http.HttpStatus
+import org.springframework.web.server.ResponseStatusException
 import reactor.core.publisher.Mono
 
 class PlayerControllerTest {
@@ -176,5 +181,138 @@ class PlayerControllerTest {
 
             controller.fadeIn(guildId)
             verify(player).fadeIn()
+        }
+
+    private fun mockMember(
+        id: String,
+        isBot: Boolean,
+    ): Member {
+        val user = mock(User::class.java)
+        `when`(user.isBot).thenReturn(isBot)
+        val member = mock(Member::class.java)
+        `when`(member.id).thenReturn(id)
+        `when`(member.user).thenReturn(user)
+        return member
+    }
+
+    @Test
+    fun `getChannels returns human memberCount and containsOwner`() {
+        botProps.ownerId = "owner-1"
+        val guild = mock(Guild::class.java)
+        `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+
+        val owner = mockMember("owner-1", isBot = false)
+        val guest = mockMember("guest-2", isBot = false)
+        val bot = mockMember("bot-3", isBot = true)
+
+        val ch1 = mock(VoiceChannel::class.java)
+        `when`(ch1.id).thenReturn("100")
+        `when`(ch1.name).thenReturn("General")
+        `when`(ch1.members).thenReturn(listOf(owner, guest, bot))
+
+        val ch2 = mock(VoiceChannel::class.java)
+        `when`(ch2.id).thenReturn("200")
+        `when`(ch2.name).thenReturn("Empty")
+        `when`(ch2.members).thenReturn(listOf(bot))
+
+        `when`(guild.voiceChannels).thenReturn(listOf(ch1, ch2))
+
+        val channels = controller.getChannels(guildId)
+        assertEquals(2, channels.size)
+        assertEquals(VoiceChannelDto("100", "General", memberCount = 2, containsOwner = true), channels[0])
+        assertEquals(VoiceChannelDto("200", "Empty", memberCount = 0, containsOwner = false), channels[1])
+    }
+
+    @Test
+    fun `play and move reject owner target when owner is not in voice or ownerId unset`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(false)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            // ownerId blank
+            botProps.ownerId = ""
+            val playUnset =
+                assertThrows(ResponseStatusException::class.java) {
+                    controller.play(guildId, PlayRequest(url = "https://example.com", channelId = "owner"))
+                }
+            assertEquals(HttpStatus.BAD_REQUEST, playUnset.statusCode)
+
+            // ownerId set, owner not in VC
+            botProps.ownerId = "owner-1"
+            val owner = mockMember("owner-1", isBot = false)
+            val voiceState = mock(GuildVoiceState::class.java)
+            `when`(voiceState.channel).thenReturn(null)
+            `when`(owner.voiceState).thenReturn(voiceState)
+            `when`(guild.getMemberById("owner-1")).thenReturn(owner)
+
+            val moveNoVc =
+                assertThrows(ResponseStatusException::class.java) {
+                    runBlocking { controller.move(guildId, MoveRequest("owner")) }
+                }
+            assertEquals(HttpStatus.BAD_REQUEST, moveNoVc.statusCode)
+        }
+
+    @Test
+    fun `play and resume reject empty channel with 409 when allowEmptyChannel is false`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val emptyCh = mock(VoiceChannel::class.java)
+            val botMember = mockMember("bot-1", isBot = true)
+            `when`(emptyCh.id).thenReturn("200")
+            `when`(emptyCh.members).thenReturn(listOf(botMember))
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(false)
+            `when`(guild.getVoiceChannelById("200")).thenReturn(emptyCh)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            val playEx =
+                assertThrows(ResponseStatusException::class.java) {
+                    controller.play(guildId, PlayRequest(url = "https://example.com", channelId = "200", allowEmptyChannel = false))
+                }
+            assertEquals(HttpStatus.CONFLICT, playEx.statusCode)
+
+            val resumeEx =
+                assertThrows(ResponseStatusException::class.java) {
+                    runBlocking {
+                        controller.resume(guildId, ResumeRequest(channelId = "200", allowEmptyChannel = false))
+                    }
+                }
+            assertEquals(HttpStatus.CONFLICT, resumeEx.statusCode)
+        }
+
+    @Test
+    fun `resume connects to channel when disconnected and resumes player`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val ch = mock(VoiceChannel::class.java)
+            val userMember = mockMember("user-1", isBot = false)
+            `when`(ch.id).thenReturn("100")
+            `when`(ch.members).thenReturn(listOf(userMember))
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(false)
+            `when`(guild.getVoiceChannelById("100")).thenReturn(ch)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            controller.resume(guildId, ResumeRequest(channelId = "100", allowEmptyChannel = false))
+            verify(audioManager).openAudioConnection(ch)
+            verify(audioManager).sendingHandler = player
+            verify(player).lastVoiceChannelId = "100"
+            verify(player).resume()
         }
 }

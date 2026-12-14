@@ -74,12 +74,20 @@ fun AudioTrack.toDto(
 data class VoiceChannelDto(
     val id: String,
     val name: String,
+    val memberCount: Int = 0,
+    val containsOwner: Boolean = false,
 )
 
 data class PlayRequest(
     val url: String? = null,
     val channelId: String? = null,
     val fadeIn: Boolean? = null,
+    val allowEmptyChannel: Boolean = true,
+)
+
+data class ResumeRequest(
+    val channelId: String? = null,
+    val allowEmptyChannel: Boolean = true,
 )
 
 data class SkipRequest(
@@ -148,6 +156,7 @@ data class DiagnosticsDto(
     val jda: JdaDiagnosticsDto,
     val jvm: JvmDiagnosticsDto,
     val cache: CacheDiagnosticsDto,
+    val lastCanary: PlaybackCanaryDto? = null,
 )
 
 data class PlaybackCanaryDto(
@@ -156,4 +165,5 @@ data class PlaybackCanaryDto(
     val trackTitle: String?,
     val source: String,
     val error: String?,
+    val checkedAtEpochMs: Long = System.currentTimeMillis(),
 )

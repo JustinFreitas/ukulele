@@ -46,4 +46,6 @@ class BotProps(
     var restrictDiscordLocalPathsToOwner: Boolean = true,
     var allowUncPaths: Boolean = true,
     var allowedLocalPaths: List<String> = emptyList(),
+    var statePersistenceTtlHours: Long = 24L,
+    var canaryScheduleEnabled: Boolean = true,
 )

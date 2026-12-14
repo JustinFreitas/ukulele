@@ -1,9 +1,16 @@
 package dev.arbjerg.ukulele.jda
 
 import dev.arbjerg.ukulele.audio.PlayerRegistry
+import dev.arbjerg.ukulele.data.GuildPropertiesService
+import dev.arbjerg.ukulele.data.PlayerStateService
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.MeterRegistry
-import net.dv8tion.jda.api.entities.channel.ChannelType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import net.dv8tion.jda.api.entities.Guild
 import net.dv8tion.jda.api.events.StatusChangeEvent
 import net.dv8tion.jda.api.events.guild.GuildLeaveEvent
 import net.dv8tion.jda.api.events.guild.voice.GuildVoiceUpdateEvent
@@ -13,9 +20,11 @@ import net.dv8tion.jda.api.events.session.ReadyEvent
 import net.dv8tion.jda.api.hooks.ListenerAdapter
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.DisposableBean
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Service
@@ -23,14 +32,20 @@ class EventHandler(
     @param:Lazy private val commandManager: CommandManager,
     private val playerRegistry: PlayerRegistry,
     @Autowired(required = false) meterRegistry: MeterRegistry? = null,
-) : ListenerAdapter() {
+    @Autowired(required = false) private val playerStateService: PlayerStateService? = null,
+    @Autowired(required = false) private val guildPropertiesService: GuildPropertiesService? = null,
+) : ListenerAdapter(),
+    DisposableBean {
     private val log: Logger = LoggerFactory.getLogger(EventHandler::class.java)
     private val commandsRegistered = AtomicBoolean(false)
+    private val restoredGuilds = ConcurrentHashMap.newKeySet<Long>()
+    private val restoreScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val voiceDisconnectedCounter: Counter? = meterRegistry?.counter("ukulele.voice.disconnected")
     private val voiceBounceResumedCounter: Counter? = meterRegistry?.counter("ukulele.voice.bounce.resumed")
 
     override fun onReady(event: ReadyEvent) {
         log.info("Shard ${event.jda.shardInfo.shardId} is ready")
+        restoreSavedQueues(event.jda.guilds)
         if (!commandsRegistered.compareAndSet(false, true)) return
 
         // Register slash commands globally (propagation can take up to ~1h on first publish).
@@ -114,5 +129,36 @@ class EventHandler(
                 event.guild.audioManager.closeAudioConnection()
             }
         }
+    }
+
+    private fun restoreSavedQueues(guilds: List<Guild>) {
+        val stateService = playerStateService ?: return
+        val propsService = guildPropertiesService ?: return
+        val candidateGuilds = guilds.filter { !restoredGuilds.contains(it.idLong) }
+        if (candidateGuilds.isEmpty()) return
+        val byId = candidateGuilds.associateBy { it.idLong }
+
+        restoreScope.launch {
+            try {
+                val savedStates = stateService.findNonExpiredForGuilds(byId.keys)
+                for (entity in savedStates) {
+                    if (!restoredGuilds.add(entity.guildId)) continue
+                    val guild = byId[entity.guildId] ?: continue
+                    try {
+                        val props = propsService.getAwait(entity.guildId)
+                        val player = playerRegistry.get(guild, props)
+                        stateService.restoreToPlayer(entity, player)
+                    } catch (e: Exception) {
+                        log.warn("Failed to restore player state for guild {}", entity.guildId, e)
+                    }
+                }
+            } catch (e: Exception) {
+                log.warn("Failed to load persisted player states on shard ready", e)
+            }
+        }
+    }
+
+    override fun destroy() {
+        restoreScope.cancel()
     }
 }

@@ -1,9 +1,6 @@
 package dev.arbjerg.ukulele.api
 
-import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import dev.arbjerg.ukulele.UkuleleApplication
-import dev.arbjerg.ukulele.audio.AudioLoadOutcome
-import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
 import net.dv8tion.jda.api.JDA
 import net.dv8tion.jda.api.sharding.ShardManager
@@ -22,7 +19,7 @@ import kotlin.math.roundToInt
 class DiagnosticsController(
     private val shardManager: ShardManager,
     private val localFileCache: LocalFileMemoryCache,
-    private val audioPlayerManager: AudioPlayerManager,
+    private val playbackCanaryService: PlaybackCanaryService,
     @Autowired(required = false)
     private val buildProperties: BuildProperties? = null,
 ) {
@@ -62,92 +59,17 @@ class DiagnosticsController(
                     maxMb = bytesToMb(cacheStats.maxBytes),
                     entryCount = cacheStats.pinnedCount + cacheStats.lruCount,
                 ),
+            lastCanary = playbackCanaryService.latest(),
         )
     }
 
     @PostMapping("/canary")
     suspend fun runPlaybackCanary(
         @RequestParam(required = false) source: String?,
-    ): PlaybackCanaryDto {
-        val targetSource = source?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CANARY_SOURCE
-        if (!isHttpUrl(targetSource)) {
-            return PlaybackCanaryDto(
-                ok = false,
-                latencyMs = 0L,
-                trackTitle = null,
-                source = targetSource,
-                error = "Canary source must be an HTTP(S) URL",
-            )
-        }
-        val startNanos = System.nanoTime()
-        val outcome =
-            audioPlayerManager.awaitLoadItem(
-                source = targetSource,
-                orderingKey = Any(),
-                timeoutMs = CANARY_TIMEOUT_MS,
-            )
-        val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
-
-        return when (outcome) {
-            is AudioLoadOutcome.Track -> {
-                PlaybackCanaryDto(
-                    ok = true,
-                    latencyMs = latencyMs,
-                    trackTitle = outcome.track.info.title,
-                    source = targetSource,
-                    error = null,
-                )
-            }
-
-            is AudioLoadOutcome.Playlist -> {
-                val selected = outcome.playlist.selectedTrack ?: outcome.playlist.tracks.firstOrNull()
-                PlaybackCanaryDto(
-                    ok = selected != null,
-                    latencyMs = latencyMs,
-                    trackTitle = selected?.info?.title,
-                    source = targetSource,
-                    error = if (selected == null) "Playlist contained no tracks" else null,
-                )
-            }
-
-            AudioLoadOutcome.NoMatch -> {
-                PlaybackCanaryDto(
-                    ok = false,
-                    latencyMs = latencyMs,
-                    trackTitle = null,
-                    source = targetSource,
-                    error = "No matches found",
-                )
-            }
-
-            is AudioLoadOutcome.Failed -> {
-                PlaybackCanaryDto(
-                    ok = false,
-                    latencyMs = latencyMs,
-                    trackTitle = null,
-                    source = targetSource,
-                    error = outcome.exception?.message ?: "Track load failed",
-                )
-            }
-
-            AudioLoadOutcome.TimedOut -> {
-                PlaybackCanaryDto(
-                    ok = false,
-                    latencyMs = latencyMs,
-                    trackTitle = null,
-                    source = targetSource,
-                    error = "Timed out after ${CANARY_TIMEOUT_MS}ms",
-                )
-            }
-        }
-    }
+    ): PlaybackCanaryDto = playbackCanaryService.runCanary(source)
 
     companion object {
-        const val DEFAULT_CANARY_SOURCE = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-        private const val CANARY_TIMEOUT_MS = 10_000L
-
-        private fun isHttpUrl(value: String): Boolean =
-            value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)
+        const val DEFAULT_CANARY_SOURCE = PlaybackCanaryService.DEFAULT_CANARY_SOURCE
 
         private fun bytesToMb(bytes: Long): Double = ((bytes / (1024.0 * 1024.0)) * 100.0).roundToInt() / 100.0
     }

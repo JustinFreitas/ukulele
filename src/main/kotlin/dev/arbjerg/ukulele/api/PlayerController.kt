@@ -109,22 +109,30 @@ class PlayerController
             @PathVariable guildId: Long,
         ): List<VoiceChannelDto> {
             val guild = shardManager.getGuildById(guildId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Guild not found")
-            return guild.voiceChannels.map { VoiceChannelDto(it.id, it.name) }
+            return guild.voiceChannels.map { channel ->
+                val humanCount = channel.members.count { !it.user.isBot }
+                val hasOwner = botProps.ownerId.isNotEmpty() && channel.members.any { it.id == botProps.ownerId }
+                VoiceChannelDto(channel.id, channel.name, humanCount, hasOwner)
+            }
         }
 
-        private fun getChannel(
+        private fun resolveTargetChannel(
             guild: net.dv8tion.jda.api.entities.Guild,
             channelId: String?,
         ): net.dv8tion.jda.api.entities.channel.middleman.AudioChannel? {
-            if (channelId == "owner" && botProps.ownerId.isNotEmpty()) {
+            if (channelId == "owner") {
+                if (botProps.ownerId.isBlank()) {
+                    throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Bot ownerId is not configured")
+                }
                 val member = guild.getMemberById(botProps.ownerId)
                 return member?.voiceState?.channel
+                    ?: throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Bot owner is not in a voice channel")
             }
-            return if (!channelId.isNullOrEmpty()) {
-                guild.getVoiceChannelById(channelId)
-            } else {
-                guild.voiceChannels.firstOrNull()
+            if (!channelId.isNullOrBlank()) {
+                return guild.getVoiceChannelById(channelId)
+                    ?: throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Voice channel not found")
             }
+            return guild.voiceChannels.firstOrNull()
         }
 
         private val scope =
@@ -140,6 +148,13 @@ class PlayerController
             @PathVariable guildId: Long,
             @RequestBody body: PlayRequest,
         ): org.springframework.http.ResponseEntity<Unit> {
+            val guild = shardManager.getGuildById(guildId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Guild not found")
+            if (!guild.audioManager.isConnected) {
+                val targetChannel = resolveTargetChannel(guild, body.channelId)
+                if (!body.allowEmptyChannel && targetChannel != null && targetChannel.members.none { !it.user.isBot }) {
+                    throw ResponseStatusException(HttpStatus.CONFLICT, "Target voice channel has no human listeners")
+                }
+            }
             scope.launch {
                 try {
                     resolveAndPlay(guildId, body)
@@ -167,10 +182,11 @@ class PlayerController
             // Ensure connected to voice
             val channelId = body.channelId
             if (!guild.audioManager.isConnected) {
-                val channel = getChannel(guild, channelId)
+                val channel = resolveTargetChannel(guild, channelId)
                 if (channel != null) {
                     guild.audioManager.openAudioConnection(channel)
                     guild.audioManager.sendingHandler = player
+                    player.lastVoiceChannelId = channel.id
                 }
             }
 
@@ -307,10 +323,24 @@ class PlayerController
         @PostMapping("/player/{guildId}/resume")
         suspend fun resume(
             @PathVariable guildId: Long,
+            @RequestBody(required = false) body: ResumeRequest? = null,
         ) {
-            val guild = shardManager.getGuildById(guildId) ?: return
+            val guild = shardManager.getGuildById(guildId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Guild not found")
             val properties = guildPropertiesService.getAwait(guildId)
-            playerRegistry.get(guild, properties).resume()
+            val player = playerRegistry.get(guild, properties)
+            if (!guild.audioManager.isConnected) {
+                val targetChannelId = body?.channelId?.takeIf { it.isNotBlank() } ?: player.lastVoiceChannelId
+                val targetChannel = resolveTargetChannel(guild, targetChannelId)
+                if (body?.allowEmptyChannel == false && targetChannel != null && targetChannel.members.none { !it.user.isBot }) {
+                    throw ResponseStatusException(HttpStatus.CONFLICT, "Target voice channel has no human listeners")
+                }
+                if (targetChannel != null) {
+                    guild.audioManager.openAudioConnection(targetChannel)
+                    guild.audioManager.sendingHandler = player
+                    player.lastVoiceChannelId = targetChannel.id
+                }
+            }
+            player.resume()
         }
 
         @PostMapping("/player/{guildId}/skip")
@@ -436,14 +466,14 @@ class PlayerController
             @PathVariable guildId: Long,
             @RequestBody body: MoveRequest,
         ) {
-            val guild = shardManager.getGuildById(guildId) ?: return
+            val guild = shardManager.getGuildById(guildId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Guild not found")
             val properties = guildPropertiesService.getAwait(guildId)
             val player = playerRegistry.get(guild, properties)
-            val channelId = body.channelId
-            val channel = getChannel(guild, channelId)
+            val channel = resolveTargetChannel(guild, body.channelId)
             if (channel != null) {
                 guild.audioManager.openAudioConnection(channel)
                 guild.audioManager.sendingHandler = player
+                player.lastVoiceChannelId = channel.id
                 player.triggerStateUpdate()
             }
         }

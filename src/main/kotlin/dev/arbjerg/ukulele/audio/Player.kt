@@ -16,6 +16,8 @@ import dev.arbjerg.ukulele.command.NowPlayingCommand
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildProperties
 import dev.arbjerg.ukulele.data.GuildPropertiesService
+import dev.arbjerg.ukulele.data.PersistedTrackDescriptor
+import dev.arbjerg.ukulele.data.PlayerStateSnapshot
 import dev.arbjerg.ukulele.utils.TextUtils
 import net.dv8tion.jda.api.audio.AudioSendHandler
 import net.dv8tion.jda.api.entities.channel.middleman.GuildMessageChannel
@@ -150,6 +152,12 @@ class Player(
     private val voiceDisconnectAutoPausedAtMs = AtomicLong(0L)
     internal var clockMillis: () -> Long = System::currentTimeMillis
 
+    @Volatile
+    var lastVoiceChannelId: String? = null
+
+    @Volatile
+    internal var onStateChanged: ((Long) -> Unit)? = null
+
     // Virtual volume (0-1000); scaled into the real min..max range by scaleVolume
     @Volatile
     var volume: Int = guildProperties.volume
@@ -186,6 +194,15 @@ class Player(
     private fun publishState() {
         val current = currentTrack
         val cache = beans.localFileCache
+        val connectedChannelId =
+            beans.shardManager
+                .getGuildById(guildId)
+                ?.audioManager
+                ?.connectedChannel
+                ?.id
+        if (connectedChannelId != null) {
+            lastVoiceChannelId = connectedChannelId
+        }
         val dto =
             PlayerStatusDto(
                 guildId = guildId.toString(),
@@ -203,17 +220,73 @@ class Player(
                 maxVolume = beans.botProps.maxVolume,
                 isReplayGainEnabled = beans.botProps.normalization,
                 queueSize = queue.size,
-                channelId =
-                    beans.shardManager
-                        .getGuildById(guildId)
-                        ?.audioManager
-                        ?.connectedChannel
-                        ?.id,
+                channelId = connectedChannelId,
                 trackFade = trackFade,
                 isFadedOut = isFadedOut,
                 cacheStats = cache?.getStats(activeTracksForCacheSnapshot()),
             )
         beans.publisher.publishUpdate(guildId.toString(), dto)
+        onStateChanged?.invoke(guildId)
+    }
+
+    fun captureStateSnapshot(): PlayerStateSnapshot =
+        synchronized(playLock) {
+            val playing = player.playingTrack
+            val currentDesc = playing?.let { PersistedTrackDescriptor.fromTrack(it) }
+            val posMs = if (playing != null) effectivePosition(playing) else 0L
+            val upcomingDescs = queue.tracks.map { PersistedTrackDescriptor.fromTrack(it) }
+            val channelId =
+                beans.shardManager
+                    .getGuildById(guildId)
+                    ?.audioManager
+                    ?.connectedChannel
+                    ?.id ?: lastVoiceChannelId
+            PlayerStateSnapshot(
+                guildId = guildId,
+                channelId = channelId,
+                volume = volume,
+                isPaused = isPaused,
+                repeatTrack = repeatTrack,
+                queueLooping = queueLooping,
+                trackFade = trackFade,
+                currentTrack = currentDesc,
+                currentPositionMs = posMs,
+                queue = upcomingDescs,
+            )
+        }
+
+    fun restoreSnapshot(
+        firstTrack: AudioTrack,
+        savedPositionMs: Long,
+        upcomingTracks: List<AudioTrack>,
+        volume: Int,
+        repeatTrack: Boolean,
+        queueLooping: Boolean,
+        trackFade: Boolean,
+        lastChannelId: String?,
+    ): Boolean {
+        synchronized(playLock) {
+            if (queueEpoch.get() != 0L || player.playingTrack != null) {
+                return false
+            }
+            this.volume = volume
+            this.repeatTrack = repeatTrack
+            this.queueLooping = queueLooping
+            this.trackFade = trackFade
+            this.lastVoiceChannelId = lastChannelId
+            queueEpoch.incrementAndGet()
+            player.isPaused = true
+            player.playTrack(firstTrack)
+            if (savedPositionMs > 0L && firstTrack.isSeekable && !firstTrack.info.isStream) {
+                firstTrack.position = savedPositionMs
+            }
+            if (upcomingTracks.isNotEmpty()) {
+                queue.add(*upcomingTracks.toTypedArray())
+            }
+        }
+        beans.localFileCache?.reconcileAndPrefetch()
+        publishState()
+        return true
     }
 
     private fun scaleVolume(v: Int): Int {

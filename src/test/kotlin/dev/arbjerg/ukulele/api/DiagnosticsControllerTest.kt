@@ -55,8 +55,9 @@ class DiagnosticsControllerTest {
 
         val buildProps = BuildProperties(Properties().apply { setProperty("version", "2.30.7") })
         val audioPlayerManager = mock(AudioPlayerManager::class.java)
+        val canaryService = PlaybackCanaryService(audioPlayerManager)
 
-        val controller = DiagnosticsController(shardManager, localCache, audioPlayerManager, buildProps)
+        val controller = DiagnosticsController(shardManager, localCache, canaryService, buildProps)
         val dto = controller.getDiagnostics()
 
         assertEquals("2.30.7", dto.version)
@@ -71,10 +72,11 @@ class DiagnosticsControllerTest {
         assertEquals(0.0, dto.cache.usedMb)
         assertTrue(dto.cache.maxMb > 0.0)
         assertEquals(0, dto.cache.entryCount)
+        assertNull(dto.lastCanary)
     }
 
     @Test
-    fun `runPlaybackCanary returns ok when track loads`() =
+    fun `runPlaybackCanary updates lastCanary in getDiagnostics`() =
         runBlocking {
             val shardManager = mock(ShardManager::class.java)
             val localCache = LocalFileMemoryCache(BotProps().apply { cacheLocalFilesInMemory = false })
@@ -92,13 +94,17 @@ class DiagnosticsControllerTest {
                 null
             }.`when`(audioPlayerManager).loadItemOrdered(any(), anyString(), any())
 
-            val controller = DiagnosticsController(shardManager, localCache, audioPlayerManager, null)
+            val canaryService = PlaybackCanaryService(audioPlayerManager)
+            val controller = DiagnosticsController(shardManager, localCache, canaryService, null)
             val result = controller.runPlaybackCanary(null)
 
             assertTrue(result.ok)
             assertEquals("Me at the zoo", result.trackTitle)
             assertEquals(DiagnosticsController.DEFAULT_CANARY_SOURCE, result.source)
             assertNull(result.error)
+
+            val diag = controller.getDiagnostics()
+            assertEquals(result, diag.lastCanary)
         }
 
     @Test
@@ -115,7 +121,7 @@ class DiagnosticsControllerTest {
                 null
             }.`when`(audioPlayerManager).loadItemOrdered(any(), anyString(), any())
 
-            val controller = DiagnosticsController(shardManager, localCache, audioPlayerManager, null)
+            val controller = DiagnosticsController(shardManager, localCache, PlaybackCanaryService(audioPlayerManager), null)
             val result = controller.runPlaybackCanary(null)
 
             assertFalse(result.ok)
@@ -131,7 +137,7 @@ class DiagnosticsControllerTest {
             cache = localCache
 
             val audioPlayerManager = mock(AudioPlayerManager::class.java)
-            val controller = DiagnosticsController(shardManager, localCache, audioPlayerManager, null)
+            val controller = DiagnosticsController(shardManager, localCache, PlaybackCanaryService(audioPlayerManager), null)
             val result = controller.runPlaybackCanary("C:\\music\\track.mp3")
 
             assertFalse(result.ok)
