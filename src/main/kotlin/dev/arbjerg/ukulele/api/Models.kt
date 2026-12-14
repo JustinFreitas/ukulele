@@ -122,3 +122,38 @@ data class ReorderRequest(
 data class FadeRequest(
     val fade: Boolean,
 )
+
+data class JdaDiagnosticsDto(
+    val shardsTotal: Int,
+    val shardsConnected: Int,
+    val averageGatewayPingMs: Double,
+)
+
+data class JvmDiagnosticsDto(
+    val heapUsedMb: Double,
+    val heapMaxMb: Double,
+)
+
+data class CacheDiagnosticsDto(
+    val enabled: Boolean,
+    val usedMb: Double,
+    val maxMb: Double,
+    val entryCount: Int,
+)
+
+data class DiagnosticsDto(
+    val version: String,
+    val uptimeMs: Long,
+    val javaVersion: String,
+    val jda: JdaDiagnosticsDto,
+    val jvm: JvmDiagnosticsDto,
+    val cache: CacheDiagnosticsDto,
+)
+
+data class PlaybackCanaryDto(
+    val ok: Boolean,
+    val latencyMs: Long,
+    val trackTitle: String?,
+    val source: String,
+    val error: String?,
+)

@@ -13,6 +13,10 @@ ktlint {
     version.set(libs.versions.ktlintEngine)
 }
 
+springBoot {
+    buildInfo()
+}
+
 tasks.withType<com.github.benmanes.gradle.versions.updates.DependencyUpdatesTask> {
     rejectVersionIf {
         val stableKeyword = listOf("RELEASE", "FINAL", "GA").any { candidate.version.uppercase().contains(it) }
