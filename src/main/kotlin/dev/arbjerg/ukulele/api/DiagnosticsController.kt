@@ -69,12 +69,21 @@ class DiagnosticsController(
     suspend fun runPlaybackCanary(
         @RequestParam(required = false) source: String?,
     ): PlaybackCanaryDto {
-        val targetSource = source?.takeIf { it.isNotBlank() } ?: DEFAULT_CANARY_SOURCE
+        val targetSource = source?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_CANARY_SOURCE
+        if (!isHttpUrl(targetSource)) {
+            return PlaybackCanaryDto(
+                ok = false,
+                latencyMs = 0L,
+                trackTitle = null,
+                source = targetSource,
+                error = "Canary source must be an HTTP(S) URL",
+            )
+        }
         val startNanos = System.nanoTime()
         val outcome =
             audioPlayerManager.awaitLoadItem(
                 source = targetSource,
-                orderingKey = CANARY_ORDERING_KEY,
+                orderingKey = Any(),
                 timeoutMs = CANARY_TIMEOUT_MS,
             )
         val latencyMs = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(0L)
@@ -135,8 +144,10 @@ class DiagnosticsController(
 
     companion object {
         const val DEFAULT_CANARY_SOURCE = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-        private const val CANARY_ORDERING_KEY = "diagnostics-canary"
         private const val CANARY_TIMEOUT_MS = 10_000L
+
+        private fun isHttpUrl(value: String): Boolean =
+            value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)
 
         private fun bytesToMb(bytes: Long): Double = ((bytes / (1024.0 * 1024.0)) * 100.0).roundToInt() / 100.0
     }

@@ -40,27 +40,31 @@ suspend fun AudioPlayerManager.awaitLoadItem(
     val outcome =
         withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine<AudioLoadOutcome> { cont ->
-                loadItemOrdered(
-                    orderingKey,
-                    source,
-                    object : AudioLoadResultHandler {
-                        override fun trackLoaded(track: AudioTrack) {
-                            if (cont.isActive) cont.resume(AudioLoadOutcome.Track(track))
-                        }
+                val future =
+                    loadItemOrdered(
+                        orderingKey,
+                        source,
+                        object : AudioLoadResultHandler {
+                            override fun trackLoaded(track: AudioTrack) {
+                                if (cont.isActive) cont.resume(AudioLoadOutcome.Track(track))
+                            }
 
-                        override fun playlistLoaded(playlist: AudioPlaylist) {
-                            if (cont.isActive) cont.resume(AudioLoadOutcome.Playlist(playlist))
-                        }
+                            override fun playlistLoaded(playlist: AudioPlaylist) {
+                                if (cont.isActive) cont.resume(AudioLoadOutcome.Playlist(playlist))
+                            }
 
-                        override fun noMatches() {
-                            if (cont.isActive) cont.resume(AudioLoadOutcome.NoMatch)
-                        }
+                            override fun noMatches() {
+                                if (cont.isActive) cont.resume(AudioLoadOutcome.NoMatch)
+                            }
 
-                        override fun loadFailed(exception: FriendlyException) {
-                            if (cont.isActive) cont.resume(AudioLoadOutcome.Failed(exception))
-                        }
-                    },
-                )
+                            override fun loadFailed(exception: FriendlyException) {
+                                if (cont.isActive) cont.resume(AudioLoadOutcome.Failed(exception))
+                            }
+                        },
+                    )
+                cont.invokeOnCancellation {
+                    future?.cancel(true)
+                }
             }
         }
     return outcome ?: AudioLoadOutcome.TimedOut

@@ -5,6 +5,8 @@ import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
+import dev.arbjerg.ukulele.audio.AudioLoadOutcome
+import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
 import dev.arbjerg.ukulele.config.BotProps
 import kotlinx.coroutines.runBlocking
@@ -20,9 +22,12 @@ import org.mockito.Mockito.any
 import org.mockito.Mockito.anyString
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.springframework.boot.info.BuildProperties
 import java.util.Properties
+import java.util.concurrent.Future
 
 class DiagnosticsControllerTest {
     private var cache: LocalFileMemoryCache? = null
@@ -116,5 +121,44 @@ class DiagnosticsControllerTest {
             assertFalse(result.ok)
             assertNull(result.trackTitle)
             assertEquals("YouTube 403", result.error)
+        }
+
+    @Test
+    fun `runPlaybackCanary rejects non-HTTP sources without invoking AudioPlayerManager`() =
+        runBlocking {
+            val shardManager = mock(ShardManager::class.java)
+            val localCache = LocalFileMemoryCache(BotProps().apply { cacheLocalFilesInMemory = false })
+            cache = localCache
+
+            val audioPlayerManager = mock(AudioPlayerManager::class.java)
+            val controller = DiagnosticsController(shardManager, localCache, audioPlayerManager, null)
+            val result = controller.runPlaybackCanary("C:\\music\\track.mp3")
+
+            assertFalse(result.ok)
+            assertEquals(0L, result.latencyMs)
+            assertNull(result.trackTitle)
+            assertEquals("C:\\music\\track.mp3", result.source)
+            assertEquals("Canary source must be an HTTP(S) URL", result.error)
+            verify(audioPlayerManager, never()).loadItemOrdered(any(), anyString(), any())
+        }
+
+    @Test
+    fun `awaitLoadItem cancels future when timeout elapses`() =
+        runBlocking {
+            val audioPlayerManager = mock(AudioPlayerManager::class.java)
+
+            @Suppress("UNCHECKED_CAST")
+            val future = mock(Future::class.java) as Future<Void>
+            `when`(audioPlayerManager.loadItemOrdered(any(), anyString(), any())).thenReturn(future)
+
+            val outcome =
+                audioPlayerManager.awaitLoadItem(
+                    source = DiagnosticsController.DEFAULT_CANARY_SOURCE,
+                    orderingKey = Any(),
+                    timeoutMs = 50L,
+                )
+
+            assertEquals(AudioLoadOutcome.TimedOut, outcome)
+            verify(future).cancel(true)
         }
 }
