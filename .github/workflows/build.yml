@@ -39,15 +39,26 @@ jobs:
         registry: ghcr.io
         username: ${{github.repository_owner}}
         password: ${{secrets.GITHUB_TOKEN}}
-    - name: Lowercase repo name
+    - name: Lowercase repo name and compute Docker tags
       if: github.repository == 'JustinFreitas/ukulele'
-      run: echo "REPO_NAME=${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
+      run: |
+        REPO_NAME="${GITHUB_REPOSITORY,,}"
+        echo "REPO_NAME=${REPO_NAME}" >> "$GITHUB_ENV"
+        TAGS="ghcr.io/${REPO_NAME}:${GITHUB_REF_NAME}"
+        if [[ "${GITHUB_REF}" == "refs/heads/master" || "${GITHUB_REF}" == refs/tags/v* ]]; then
+          TAGS="${TAGS}"$'\n'"ghcr.io/${REPO_NAME}:latest"
+        fi
+        {
+          echo "DOCKER_TAGS<<EOF"
+          echo "${TAGS}"
+          echo "EOF"
+        } >> "$GITHUB_ENV"
     - name: Docker build and push
       uses: docker/build-push-action@v7
       if: github.repository == 'JustinFreitas/ukulele'
       with:
         platforms: linux/amd64,linux/arm64
-        tags: ghcr.io/${{ env.REPO_NAME }}:${{ github.ref_name }}
+        tags: ${{ env.DOCKER_TAGS }}
         push: true
         context: .
     - name: Smoke test Docker container
