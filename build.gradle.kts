@@ -32,7 +32,7 @@ kotlin {
 }
 
 group = "dev.arbjerg"
-version = "2.30.11"
+version = "2.30.12"
 
 repositories {
     mavenLocal()

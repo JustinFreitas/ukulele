@@ -11,8 +11,8 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 TOML_PATH = os.path.join(ROOT_DIR, "gradle", "libs.versions.toml")
 REPORT_PATH = os.path.join(ROOT_DIR, "build", "dependencyUpdates", "report.json")
 
-# Excluded catalog version references (custom forks, managed by triggers; httpclient5 pinned for lavaplayer 5.6.x ABI)
-EXCLUDE_REFS = {"lavaplayer", "youtubeSource", "httpclient5"}
+# Excluded catalog version references (custom forks, managed by triggers)
+EXCLUDE_REFS = {"lavaplayer", "youtubeSource"}
 
 def find_ref_for_library(group, name, toml_data):
     for lib_key, lib_val in toml_data.get("libraries", {}).items():
