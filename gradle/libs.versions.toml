@@ -1,6 +1,6 @@
 [versions]
 kotlin = "2.5.0"
-springBoot = "4.2.0"
+springBoot = "4.2.1"
 jackson = "3.3.1"
 jacksonAnnotations = "2.23"
 netty = "4.2.22.Final"
