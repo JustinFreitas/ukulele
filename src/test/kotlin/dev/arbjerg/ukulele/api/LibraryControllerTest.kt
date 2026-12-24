@@ -2,6 +2,7 @@ package dev.arbjerg.ukulele.api
 
 import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
+import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
 import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist
@@ -196,5 +197,20 @@ class LibraryControllerTest {
 
             val controller = LibraryController(apm, null)
             assertTrue(controller.searchRemote("nonexistent", limit = 5).isEmpty())
+        }
+
+    @Test
+    fun `searchRemote returns empty list on loadFailed`() =
+        runBlocking {
+            val apm = mock(AudioPlayerManager::class.java)
+            doAnswer { inv ->
+                inv
+                    .getArgument<AudioLoadResultHandler>(2)
+                    .loadFailed(FriendlyException("boom", FriendlyException.Severity.COMMON, null))
+                null
+            }.`when`(apm).loadItemOrdered(any(), anyString(), any())
+
+            val controller = LibraryController(apm, null)
+            assertTrue(controller.searchRemote("broken", limit = 5).isEmpty())
         }
 }

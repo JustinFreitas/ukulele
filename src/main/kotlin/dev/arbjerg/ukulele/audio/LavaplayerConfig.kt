@@ -27,7 +27,7 @@ class LavaplayerConfig(
 
         val ytOptions =
             YoutubeSourceOptions()
-                .setAllowSearch(false)
+                .setAllowSearch(true)
                 .setAllowDirectVideoIds(true)
                 .setAllowDirectPlaylistIds(true)
 

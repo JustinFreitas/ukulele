@@ -4,6 +4,7 @@ import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import dev.arbjerg.ukulele.audio.AudioLoadOutcome
 import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalPathIndexService
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.RequestMapping
@@ -16,6 +17,8 @@ class LibraryController(
     private val apm: AudioPlayerManager,
     @Autowired(required = false) private val localPathIndexService: LocalPathIndexService? = null,
 ) {
+    private val log = LoggerFactory.getLogger(LibraryController::class.java)
+
     @GetMapping("/library/search")
     fun searchLibrary(
         @RequestParam(name = "q", required = false, defaultValue = "") query: String,
@@ -73,7 +76,17 @@ class LibraryController(
                 )
             }
 
-            else -> {
+            AudioLoadOutcome.NoMatch -> {
+                emptyList()
+            }
+
+            is AudioLoadOutcome.Failed -> {
+                log.warn("Remote search failed for query '{}'", trimmed, outcome.exception)
+                emptyList()
+            }
+
+            AudioLoadOutcome.TimedOut -> {
+                log.warn("Remote search timed out for query '{}'", trimmed)
                 emptyList()
             }
         }
