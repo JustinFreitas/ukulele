@@ -22,7 +22,8 @@ tasks.withType<com.github.benmanes.gradle.versions.updates.DependencyUpdatesTask
         val stableKeyword = listOf("RELEASE", "FINAL", "GA").any { candidate.version.uppercase().contains(it) }
         val regex = "^[0-9,.v-]+(-r)?$".toRegex()
         val isStable = stableKeyword || regex.matches(candidate.version)
-        !isStable
+        val isBrokenJdave = candidate.group == "club.minnced" && candidate.version == "0.1.9"
+        !isStable || isBrokenJdave
     }
     outputFormatter = "json,plain"
 }
@@ -32,7 +33,7 @@ kotlin {
 }
 
 group = "dev.arbjerg"
-version = "2.31.2"
+version = "2.31.3"
 
 repositories {
     mavenLocal()
