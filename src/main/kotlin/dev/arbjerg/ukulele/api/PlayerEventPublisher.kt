@@ -17,4 +17,13 @@ class PlayerEventPublisher(
             messagingTemplate.convertAndSend("/topic/player/$guildId", status)
         }
     }
+
+    fun publishEvent(
+        guildId: String,
+        event: PlayerEventDto,
+    ) {
+        if (botProps.useWebsockets) {
+            messagingTemplate.convertAndSend("/topic/player/$guildId/events", event)
+        }
+    }
 }

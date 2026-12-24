@@ -315,4 +315,157 @@ class PlayerControllerTest {
             verify(player).lastVoiceChannelId = "100"
             verify(player).resume()
         }
+
+    @Test
+    fun `previous, duck, and skip with fade delegate to player`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val player = mock(Player::class.java)
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            controller.previous(guildId, PreviousRequest(force = true))
+            verify(player).previous(force = true)
+
+            controller.duck(guildId, DuckRequest(duck = true))
+            verify(player).setDuck(true)
+
+            controller.duck(guildId, null)
+            verify(player).setDuck(null)
+
+            controller.skip(guildId, SkipRequest(index = null, fade = true))
+            verify(player).skip(0..0, forceFade = true)
+
+            controller.skip(guildId, SkipRequest(index = 2, fade = false))
+            verify(player).skip(0..2)
+        }
+
+    @Test
+    fun `getPlayer exposes historySize, canGoPrevious, isDucked, and lastError`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val errorEvent =
+                PlayerEventDto(
+                    id = "e1",
+                    code = "LOAD_FAILED",
+                    source = "https://bad",
+                    message = "403",
+                    timestampMs = 123L,
+                )
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.connectedChannel).thenReturn(null)
+            `when`(player.upcomingTracks).thenReturn(emptyList())
+            `when`(player.historySize).thenReturn(4)
+            `when`(player.canGoPrevious).thenReturn(true)
+            `when`(player.isDucked).thenReturn(true)
+            `when`(player.activeLastError).thenReturn(errorEvent)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            val status = controller.getPlayer(guildId)
+            assertEquals(4, status.historySize)
+            assertTrue(status.canGoPrevious)
+            assertTrue(status.isDucked)
+            assertEquals(errorEvent, status.lastError)
+        }
+
+    @Test
+    fun `resolveAndPlay uses localPathIndexService, playNext calls addFirst, and fadeIn only arms when idle`() =
+        runBlocking {
+            val indexService = mock(dev.arbjerg.ukulele.audio.local.LocalPathIndexService::class.java)
+            val ctrl = PlayerController(playerRegistry, guildPropertiesService, shardManager, apm, botProps, null, indexService)
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val existing = mock(com.sedmelluq.discord.lavaplayer.track.AudioTrack::class.java)
+            val loaded = mock(com.sedmelluq.discord.lavaplayer.track.AudioTrack::class.java)
+            `when`(loaded.info).thenReturn(
+                com.sedmelluq.discord.lavaplayer.track
+                    .AudioTrackInfo("Song", "Artist", 10_000L, "id", false, "uri"),
+            )
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(true)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+            `when`(indexService.resolve("local:abc123")).thenReturn("https://resolved.example/song.mp3")
+            org.mockito.Mockito
+                .doAnswer { inv ->
+                    val handler = inv.getArgument<com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler>(2)
+                    handler.trackLoaded(loaded)
+                    null
+                }.`when`(apm)
+                .loadItemOrdered(
+                    org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq("https://resolved.example/song.mp3"),
+                    org.mockito.ArgumentMatchers.any(),
+                )
+
+            // When already playing: fadeIn must NOT be armed, playNext calls addFirst
+            `when`(player.currentTrack).thenReturn(existing)
+            ctrl.resolveAndPlay(guildId, PlayRequest(url = "local:abc123", fadeIn = true, playNext = true))
+            verify(indexService).resolve("local:abc123")
+            verify(player, org.mockito.Mockito.never()).isFadeInArmed = true
+            verify(player).addFirst(loaded)
+
+            // When idle: fadeIn IS armed
+            `when`(player.currentTrack).thenReturn(null)
+            ctrl.resolveAndPlay(guildId, PlayRequest(url = "local:abc123", fadeIn = true, playNext = false))
+            verify(player).isFadeInArmed = true
+            verify(player).add(loaded)
+        }
+
+    @Test
+    fun `resolveAndPlay emits error events for load failure and outer exception without arming fadeIn`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(true)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            org.mockito.Mockito
+                .doAnswer { inv ->
+                    val handler = inv.getArgument<com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler>(2)
+                    handler.loadFailed(
+                        com.sedmelluq.discord.lavaplayer.tools.FriendlyException(
+                            "Forbidden",
+                            com.sedmelluq.discord.lavaplayer.tools.FriendlyException.Severity.COMMON,
+                            null,
+                        ),
+                    )
+                    null
+                }.`when`(apm)
+                .loadItemOrdered(
+                    org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.anyString(),
+                    org.mockito.ArgumentMatchers.any(),
+                )
+
+            controller.resolveAndPlay(guildId, PlayRequest(url = "https://example.com/403", fadeIn = true))
+            verify(player, org.mockito.Mockito.never()).isFadeInArmed = true
+            verify(player).emitErrorEvent(
+                org.mockito.ArgumentMatchers.eq("LOAD_FAILED") ?: "LOAD_FAILED",
+                org.mockito.ArgumentMatchers.eq("https://example.com/403") ?: "https://example.com/403",
+                org.mockito.ArgumentMatchers.contains("Forbidden") ?: "Forbidden",
+            )
+
+            // Outer catch emits PLAY_ERROR
+            `when`(audioManager.isConnected).thenThrow(IllegalStateException("boom"))
+            controller.resolveAndPlay(guildId, PlayRequest(url = "https://example.com/boom"))
+            verify(player).emitErrorEvent(
+                org.mockito.ArgumentMatchers.eq("PLAY_ERROR") ?: "PLAY_ERROR",
+                org.mockito.ArgumentMatchers.eq("https://example.com/boom") ?: "https://example.com/boom",
+                org.mockito.ArgumentMatchers.eq("boom") ?: "boom",
+            )
+        }
 }

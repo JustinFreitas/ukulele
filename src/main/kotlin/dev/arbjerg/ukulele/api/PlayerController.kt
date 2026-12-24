@@ -7,11 +7,13 @@ import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
 import dev.arbjerg.ukulele.audio.awaitLoadItem
 import dev.arbjerg.ukulele.audio.local.LocalFileMemoryCache
+import dev.arbjerg.ukulele.audio.local.LocalPathIndexService
 import dev.arbjerg.ukulele.audio.local.LocalPathInputUtils
 import dev.arbjerg.ukulele.command.QueueCommand
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildPropertiesService
 import dev.arbjerg.ukulele.utils.TextUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -41,6 +43,7 @@ class PlayerController
         val apm: AudioPlayerManager,
         val botProps: BotProps,
         @Autowired(required = false) val localFileCache: LocalFileMemoryCache?,
+        @Autowired(required = false) val localPathIndexService: LocalPathIndexService? = null,
     ) : DisposableBean {
         constructor(
             playerRegistry: PlayerRegistry,
@@ -48,7 +51,13 @@ class PlayerController
             shardManager: ShardManager,
             apm: AudioPlayerManager,
             botProps: BotProps,
-        ) : this(playerRegistry, guildPropertiesService, shardManager, apm, botProps, null)
+        ) : this(playerRegistry, guildPropertiesService, shardManager, apm, botProps, null, null)
+
+        private data class PlayItemError(
+            val code: String,
+            val source: String?,
+            val message: String,
+        )
 
         private val log = org.slf4j.LoggerFactory.getLogger(PlayerController::class.java)
 
@@ -90,6 +99,11 @@ class PlayerController
                     trackFade = player.trackFade,
                     isFadedOut = player.isFadedOut,
                     cacheStats = localFileCache?.getStats(player.activeTracksForCacheSnapshot()),
+                    historySize = player.historySize,
+                    canGoPrevious = player.canGoPrevious,
+                    isDucked = player.isDucked,
+                    lastError = player.activeLastError,
+                    activePresetId = player.activePresetId,
                 )
             return dto
         }
@@ -167,7 +181,7 @@ class PlayerController
                 .build()
         }
 
-        private suspend fun resolveAndPlay(
+        internal suspend fun resolveAndPlay(
             guildId: Long,
             body: PlayRequest,
         ) {
@@ -179,135 +193,172 @@ class PlayerController
             val properties = guildPropertiesService.getAwait(guildId)
             val player = playerRegistry.get(guild, properties)
 
-            // Ensure connected to voice
-            val channelId = body.channelId
-            if (!guild.audioManager.isConnected) {
-                val channel = resolveTargetChannel(guild, channelId)
-                if (channel != null) {
-                    guild.audioManager.openAudioConnection(channel)
-                    guild.audioManager.sendingHandler = player
-                    player.lastVoiceChannelId = channel.id
-                }
-            }
-
-            if (body.fadeIn == true) {
-                player.isFadeInArmed = true
-            }
-
-            val rawUrl = body.url?.trim() ?: ""
-            val identifiers =
-                if (rawUrl.isEmpty()) {
-                    botProps.playlist.split("|")
-                } else {
-                    rawUrl.split("|")
+            try {
+                // Ensure connected to voice
+                val channelId = body.channelId
+                if (!guild.audioManager.isConnected) {
+                    val channel = resolveTargetChannel(guild, channelId)
+                    if (channel != null) {
+                        guild.audioManager.openAudioConnection(channel)
+                        guild.audioManager.sendingHandler = player
+                        player.lastVoiceChannelId = channel.id
+                    }
                 }
 
-            fun labelled(
-                track: AudioTrack,
-                queueLabel: String,
-                startOffsetMs: Long?,
-            ): AudioTrack {
-                if (botProps.prependQueueLabelToTitle && queueLabel.isNotEmpty()) {
-                    track.info.title = "$queueLabel - ${track.info.title}"
+                val rawUrl = body.url?.trim() ?: ""
+                val identifiers =
+                    if (rawUrl.isEmpty()) {
+                        botProps.playlist.split("|")
+                    } else {
+                        rawUrl.split("|")
+                    }
+
+                fun labelled(
+                    track: AudioTrack,
+                    queueLabel: String,
+                    startOffsetMs: Long?,
+                ): AudioTrack {
+                    if (botProps.prependQueueLabelToTitle && queueLabel.isNotEmpty()) {
+                        track.info.title = "$queueLabel - ${track.info.title}"
+                    }
+                    val normalizedOffsetMs = startOffsetMs?.takeIf { it > 0L } ?: 0L
+                    val normalizedLabel = queueLabel.takeIf { it.isNotEmpty() }
+                    if (normalizedOffsetMs > 0L || normalizedLabel != null) {
+                        track.userData = TrackStartOffset(offsetMs = normalizedOffsetMs, queueLabel = normalizedLabel)
+                    }
+                    return track
                 }
-                val normalizedOffsetMs = startOffsetMs?.takeIf { it > 0L } ?: 0L
-                val normalizedLabel = queueLabel.takeIf { it.isNotEmpty() }
-                if (normalizedOffsetMs > 0L || normalizedLabel != null) {
-                    track.userData = TrackStartOffset(offsetMs = normalizedOffsetMs, queueLabel = normalizedLabel)
-                }
-                return track
-            }
 
-            // Resolve every identifier concurrently (preserving input order), then add all tracks to the queue
-            // in a single bulk operation (one queue insert + one websocket player-status update).
-            val perItemResults =
-                coroutineScope {
-                    identifiers
-                        .map { it.trim() }
-                        .filter { it.isNotEmpty() }
-                        .map { trimmed ->
-                            async {
-                                val parsed = LocalPathInputUtils.parsePlayIdentifier(trimmed)
-                                val queueLabel = parsed?.queueLabel ?: ""
-                                val source = parsed?.source ?: LocalPathInputUtils.stripWrappingQuotesAndAngles(trimmed)
-                                val startOffsetMs = parsed?.startOffsetMs
-                                val itemAccepted = mutableListOf<AudioTrack>()
-                                val itemErrors = mutableListOf<String>()
+                // Resolve every identifier concurrently (preserving input order), then add all tracks to the queue
+                // in a single bulk operation (one queue insert + one websocket player-status update).
+                val perItemResults =
+                    coroutineScope {
+                        identifiers
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .map { trimmed ->
+                                async {
+                                    val parsed = LocalPathInputUtils.parsePlayIdentifier(trimmed)
+                                    val queueLabel = parsed?.queueLabel ?: ""
+                                    val rawSource = parsed?.source ?: LocalPathInputUtils.stripWrappingQuotesAndAngles(trimmed)
+                                    val source = localPathIndexService?.resolve(rawSource) ?: rawSource
+                                    val startOffsetMs = parsed?.startOffsetMs
+                                    val itemAccepted = mutableListOf<AudioTrack>()
+                                    val itemErrors = mutableListOf<PlayItemError>()
 
-                                if (source.isNotEmpty()) {
-                                    val denial =
-                                        LocalPathInputUtils.checkPathAccess(
-                                            source = source,
-                                            botProps = botProps,
-                                            isDiscordInvoker = false,
-                                            invokerId = null,
-                                        )
-                                    if (denial != null) {
-                                        log.warn("Denied play source '{}': {}", source, denial)
-                                        itemErrors.add(denial)
-                                    } else {
-                                        when (val outcome = apm.awaitLoadItem(source = source, orderingKey = source)) {
-                                            is AudioLoadOutcome.Track -> {
-                                                itemAccepted.add(labelled(outcome.track, queueLabel, startOffsetMs))
-                                            }
+                                    if (source.isNotEmpty()) {
+                                        val denial =
+                                            LocalPathInputUtils.checkPathAccess(
+                                                source = source,
+                                                botProps = botProps,
+                                                isDiscordInvoker = false,
+                                                invokerId = null,
+                                            )
+                                        if (denial != null) {
+                                            log.warn("Denied play source '{}': {}", source, denial)
+                                            itemErrors.add(PlayItemError(code = "PATH_DENIED", source = source, message = denial))
+                                        } else {
+                                            when (val outcome = apm.awaitLoadItem(source = source, orderingKey = source)) {
+                                                is AudioLoadOutcome.Track -> {
+                                                    itemAccepted.add(labelled(outcome.track, queueLabel, startOffsetMs))
+                                                }
 
-                                            is AudioLoadOutcome.Playlist -> {
-                                                val playlist = outcome.playlist
-                                                if (playlist.isSearchResult) {
-                                                    playlist.tracks.firstOrNull()?.let {
-                                                        itemAccepted.add(labelled(it, queueLabel, startOffsetMs))
-                                                    }
-                                                } else {
-                                                    playlist.tracks.forEach {
-                                                        itemAccepted.add(labelled(it, queueLabel, null))
+                                                is AudioLoadOutcome.Playlist -> {
+                                                    val playlist = outcome.playlist
+                                                    if (playlist.isSearchResult) {
+                                                        playlist.tracks.firstOrNull()?.let {
+                                                            itemAccepted.add(labelled(it, queueLabel, startOffsetMs))
+                                                        }
+                                                    } else {
+                                                        playlist.tracks.forEach {
+                                                            itemAccepted.add(labelled(it, queueLabel, null))
+                                                        }
                                                     }
                                                 }
-                                            }
 
-                                            AudioLoadOutcome.NoMatch -> {
-                                                log.warn("No matches found for source: {}", source)
-                                                itemErrors.add("Nothing found for '${TextUtils.truncate(source, 120)}'")
-                                            }
+                                                AudioLoadOutcome.NoMatch -> {
+                                                    log.warn("No matches found for source: {}", source)
+                                                    itemErrors.add(
+                                                        PlayItemError(
+                                                            code = "NO_MATCH",
+                                                            source = source,
+                                                            message = "Nothing found for '${TextUtils.truncate(source, 120)}'",
+                                                        ),
+                                                    )
+                                                }
 
-                                            is AudioLoadOutcome.Failed -> {
-                                                log.error("Load failed for source: {}", source, outcome.exception)
-                                                itemErrors.add(
-                                                    "Failed to load '${TextUtils.truncate(
-                                                        source,
-                                                        100,
-                                                    )}': ${TextUtils.truncate(outcome.exception?.message ?: "Unknown error", 150)}",
-                                                )
-                                            }
+                                                is AudioLoadOutcome.Failed -> {
+                                                    log.error("Load failed for source: {}", source, outcome.exception)
+                                                    itemErrors.add(
+                                                        PlayItemError(
+                                                            code = "LOAD_FAILED",
+                                                            source = source,
+                                                            message =
+                                                                "Failed to load '${TextUtils.truncate(source, 100)}': " +
+                                                                    TextUtils.truncate(outcome.exception?.message ?: "Unknown error", 150),
+                                                        ),
+                                                    )
+                                                }
 
-                                            AudioLoadOutcome.TimedOut -> {
-                                                log.warn("Timed out loading source: {}", source)
-                                                itemErrors.add("Timed out loading '${TextUtils.truncate(source, 120)}'")
+                                                AudioLoadOutcome.TimedOut -> {
+                                                    log.warn("Timed out loading source: {}", source)
+                                                    itemErrors.add(
+                                                        PlayItemError(
+                                                            code = "LOAD_TIMEOUT",
+                                                            source = source,
+                                                            message = "Timed out loading '${TextUtils.truncate(source, 120)}'",
+                                                        ),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
+                                    itemAccepted to itemErrors
                                 }
-                                itemAccepted to itemErrors
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                    }
+
+                val accepted = perItemResults.flatMap { it.first }
+                val errors = perItemResults.flatMap { it.second }
+
+                if (accepted.isNotEmpty()) {
+                    if (body.fadeIn == true && player.currentTrack == null) {
+                        player.isFadeInArmed = true
+                    }
+                    if (body.playNext) {
+                        player.addFirst(*accepted.toTypedArray())
+                    } else {
+                        player.add(*accepted.toTypedArray())
+                    }
                 }
 
-            val accepted = perItemResults.flatMap { it.first }
-            val errors = perItemResults.flatMap { it.second }
-
-            if (accepted.isNotEmpty()) {
-                player.add(*accepted.toTypedArray())
-            }
-
-            if (errors.isNotEmpty()) {
-                log.warn("Some load errors occurred while processing play request for guild $guildId: {}", errors.joinToString("; "))
-                val shown = errors.take(5)
-                val suffix = if (errors.size > shown.size) "\n…and ${errors.size - shown.size} more error(s)." else ""
-                val discordMsg =
-                    TextUtils.truncate(
-                        "Failed to load some tracks:\n" + shown.joinToString("\n") + suffix,
-                        QueueCommand.MAX_DISCORD_MESSAGE_LEN,
+                if (errors.isNotEmpty()) {
+                    val errorMessages = errors.map { it.message }
+                    log.warn(
+                        "Some load errors occurred while processing play request for guild $guildId: {}",
+                        errorMessages.joinToString("; "),
                     )
-                player.lastChannel?.sendMessage(discordMsg)?.queue()
+                    errors.forEach { err ->
+                        player.emitErrorEvent(code = err.code, source = err.source, message = err.message)
+                    }
+                    val shown = errorMessages.take(5)
+                    val suffix = if (errorMessages.size > shown.size) "\n…and ${errorMessages.size - shown.size} more error(s)." else ""
+                    val discordMsg =
+                        TextUtils.truncate(
+                            "Failed to load some tracks:\n" + shown.joinToString("\n") + suffix,
+                            QueueCommand.MAX_DISCORD_MESSAGE_LEN,
+                        )
+                    player.lastChannel?.sendMessage(discordMsg)?.queue()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error("Failed to run resolveAndPlay asynchronously for guild $guildId", e)
+                player.emitErrorEvent(
+                    code = "PLAY_ERROR",
+                    source = body.url?.trim()?.takeIf { it.isNotEmpty() },
+                    message = e.message ?: "Unexpected error while loading tracks",
+                )
             }
         }
 
@@ -352,7 +403,32 @@ class PlayerController
             val properties = guildPropertiesService.getAwait(guildId)
             val index = body?.index
             val range = if (index != null && index >= 0) 0..index else 0..0
-            playerRegistry.get(guild, properties).skip(range)
+            val player = playerRegistry.get(guild, properties)
+            if (body?.fade == true) {
+                player.skip(range, forceFade = true)
+            } else {
+                player.skip(range)
+            }
+        }
+
+        @PostMapping("/player/{guildId}/previous")
+        suspend fun previous(
+            @PathVariable guildId: Long,
+            @RequestBody(required = false) body: PreviousRequest? = null,
+        ) {
+            val guild = shardManager.getGuildById(guildId) ?: return
+            val properties = guildPropertiesService.getAwait(guildId)
+            playerRegistry.get(guild, properties).previous(force = body?.force ?: false)
+        }
+
+        @PostMapping("/player/{guildId}/duck")
+        suspend fun duck(
+            @PathVariable guildId: Long,
+            @RequestBody(required = false) body: DuckRequest? = null,
+        ) {
+            val guild = shardManager.getGuildById(guildId) ?: return
+            val properties = guildPropertiesService.getAwait(guildId)
+            playerRegistry.get(guild, properties).setDuck(body?.duck)
         }
 
         @PostMapping("/player/{guildId}/volume")

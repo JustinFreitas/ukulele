@@ -142,13 +142,13 @@ class WebSocketConfig(
                             }
                         }
 
-                        // Validate subscription destination: must be /topic/player/{guildId} and the guild must exist
+                        // Validate subscription destination: must be /topic/player/{guildId} or /topic/player/{guildId}/events and the guild must exist
                         val destination = accessor.destination
                         if (destination == null) {
                             securityService.registerFailedAttempt(ip)
                             throw MessagingException("Access Denied: Missing subscription destination")
                         }
-                        val matchResult = "^/topic/player/(\\d+)$".toRegex().find(destination)
+                        val matchResult = "^/topic/player/(\\d+)(?:/events)?$".toRegex().find(destination)
                         if (matchResult != null) {
                             val guildId = matchResult.groupValues[1].toLongOrNull()
                             if (guildId == null || shardManager.getGuildById(guildId) == null) {

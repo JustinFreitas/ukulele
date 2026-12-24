@@ -17,7 +17,11 @@ class SkipCommandTest {
 
     private fun track(title: String): AudioTrack {
         val t = mock(AudioTrack::class.java)
-        `when`(t.info).thenReturn(AudioTrackInfo(title, "Author", 1000L, "id-$title", false, "uri-$title"))
+        val clone = mock(AudioTrack::class.java)
+        val info = AudioTrackInfo(title, "Author", 1000L, "id-$title", false, "uri-$title")
+        `when`(t.info).thenReturn(info)
+        `when`(clone.info).thenReturn(info)
+        `when`(t.makeClone()).thenReturn(clone)
         return t
     }
 

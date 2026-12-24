@@ -1,5 +1,7 @@
 package dev.arbjerg.ukulele.audio.local
 
+import dev.arbjerg.ukulele.api.LibraryItemDto
+import dev.arbjerg.ukulele.api.LibrarySearchResponseDto
 import dev.arbjerg.ukulele.config.BotProps
 import net.dv8tion.jda.api.interactions.commands.Command
 import org.slf4j.LoggerFactory
@@ -14,8 +16,9 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -34,7 +37,12 @@ class LocalPathIndexService(
             }
         }
     private val refreshInProgress = AtomicBoolean(false)
-    private val tokenToPath = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var inFlightRefreshLatch: CountDownLatch? = null
+
+    @Volatile
+    private var tokenToPath: Map<String, String> = emptyMap()
 
     @Volatile
     private var cachedEntries: List<IndexedLocalPath> = emptyList()
@@ -46,6 +54,10 @@ class LocalPathIndexService(
         val value: String,
         val fullPath: String,
         val label: String,
+        val token: String = value,
+        val name: String = label,
+        val relativePath: String = label,
+        val isDirectory: Boolean = false,
     )
 
     fun suggest(
@@ -62,7 +74,15 @@ class LocalPathIndexService(
 
         val now = System.currentTimeMillis()
         if (cachedEntries.isEmpty() || now - lastRefreshMs > CACHE_TTL_MS) {
+            val isColdStart = cachedEntries.isEmpty() && lastRefreshMs == 0L
             triggerAsyncRefresh()
+            if (isColdStart) {
+                try {
+                    inFlightRefreshLatch?.await(COLD_START_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
         }
 
         val snapshot = cachedEntries
@@ -86,6 +106,86 @@ class LocalPathIndexService(
             }.toList()
     }
 
+    fun search(
+        query: String,
+        offset: Int = 0,
+        limit: Int = 50,
+    ): LibrarySearchResponseDto {
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, MAX_SEARCH_LIMIT)
+        if (botProps.allowedLocalPaths.isEmpty()) {
+            return LibrarySearchResponseDto(
+                items = emptyList(),
+                total = 0,
+                offset = safeOffset,
+                limit = safeLimit,
+                hasMore = false,
+                indexedCount = 0,
+            )
+        }
+
+        val now = System.currentTimeMillis()
+        if (cachedEntries.isEmpty() || now - lastRefreshMs > CACHE_TTL_MS) {
+            val isColdStart = cachedEntries.isEmpty() && lastRefreshMs == 0L
+            triggerAsyncRefresh()
+            if (isColdStart) {
+                try {
+                    inFlightRefreshLatch?.await(COLD_START_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+
+        val snapshot = cachedEntries
+        if (snapshot.isEmpty()) {
+            return LibrarySearchResponseDto(
+                items = emptyList(),
+                total = 0,
+                offset = safeOffset,
+                limit = safeLimit,
+                hasMore = false,
+                indexedCount = 0,
+            )
+        }
+
+        val normalizedQuery = query.trim().lowercase(Locale.ROOT)
+        val filtered =
+            if (normalizedQuery.isEmpty()) {
+                snapshot
+            } else {
+                snapshot.filter { entry ->
+                    entry.relativePath.lowercase(Locale.ROOT).contains(normalizedQuery) ||
+                        entry.name.lowercase(Locale.ROOT).contains(normalizedQuery) ||
+                        entry.fullPath.lowercase(Locale.ROOT).contains(normalizedQuery)
+                }
+            }
+
+        val total = filtered.size
+        val slice =
+            if (safeOffset >= total) {
+                emptyList()
+            } else {
+                filtered.subList(safeOffset, minOf(safeOffset + safeLimit, total)).map { entry ->
+                    LibraryItemDto(
+                        token = entry.token,
+                        name = entry.name,
+                        relativePath = entry.relativePath,
+                        isDirectory = entry.isDirectory,
+                    )
+                }
+            }
+
+        return LibrarySearchResponseDto(
+            items = slice,
+            total = total,
+            offset = safeOffset,
+            limit = safeLimit,
+            hasMore = safeOffset + slice.size < total,
+            indexedCount = snapshot.size,
+        )
+    }
+
     fun resolve(source: String): String {
         val trimmed = source.trim()
         return if (trimmed.startsWith(TOKEN_PREFIX)) {
@@ -96,13 +196,16 @@ class LocalPathIndexService(
     }
 
     internal fun refreshNow() {
-        val entries = scanAllowedPaths()
+        val (entries, freshTokens) = scanAllowedPaths()
+        tokenToPath = freshTokens
         cachedEntries = entries
         lastRefreshMs = System.currentTimeMillis()
     }
 
     private fun triggerAsyncRefresh() {
         if (!refreshInProgress.compareAndSet(false, true)) return
+        val latch = CountDownLatch(1)
+        inFlightRefreshLatch = latch
         try {
             refreshExecutor.submit {
                 try {
@@ -110,19 +213,22 @@ class LocalPathIndexService(
                 } catch (t: Throwable) {
                     log.warn("Failed to refresh local path index", t)
                 } finally {
+                    latch.countDown()
                     refreshInProgress.set(false)
                 }
             }
         } catch (t: Throwable) {
+            latch.countDown()
             refreshInProgress.set(false)
             log.warn("Failed to schedule local path index refresh", t)
         }
     }
 
-    private fun scanAllowedPaths(): List<IndexedLocalPath> {
+    private fun scanAllowedPaths(): Pair<List<IndexedLocalPath>, Map<String, String>> {
         val maxEntries = (botProps.maxFolderTracks.coerceAtLeast(1) * 4).coerceAtMost(MAX_INDEXED_ENTRIES)
         val maxDepth = botProps.maxFolderDepth.coerceAtLeast(1)
         val results = mutableListOf<IndexedLocalPath>()
+        val freshTokens = HashMap<String, String>()
 
         for (rawRoot in botProps.allowedLocalPaths) {
             if (results.size >= maxEntries) break
@@ -155,7 +261,7 @@ class LocalPathIndexService(
                                 return FileVisitResult.SKIP_SUBTREE
                             }
                             if (dir != rootPath) {
-                                results.add(buildEntry(rootPath, dir, isDirectory = true))
+                                results.add(buildEntry(rootPath, dir, isDirectory = true, freshTokens = freshTokens))
                             }
                             return if (results.size >= maxEntries) FileVisitResult.TERMINATE else FileVisitResult.CONTINUE
                         }
@@ -167,8 +273,8 @@ class LocalPathIndexService(
                             if (results.size >= maxEntries) return FileVisitResult.TERMINATE
                             val name = file.fileName?.toString() ?: return FileVisitResult.CONTINUE
                             val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
-                            if (ext in LocalPathInputUtils.supportedAudioExtensions) {
-                                results.add(buildEntry(rootPath, file, isDirectory = false))
+                            if (ext in LocalPathInputUtils.supportedAudioExtensions || ext == "m3u" || ext == "m3u8") {
+                                results.add(buildEntry(rootPath, file, isDirectory = false, freshTokens = freshTokens))
                             }
                             return if (results.size >= maxEntries) FileVisitResult.TERMINATE else FileVisitResult.CONTINUE
                         }
@@ -183,13 +289,14 @@ class LocalPathIndexService(
                 log.warn("Error scanning allowed local path '{}'", rawRoot, t)
             }
         }
-        return results
+        return results to freshTokens
     }
 
     private fun buildEntry(
         root: Path,
         target: Path,
         isDirectory: Boolean,
+        freshTokens: MutableMap<String, String>,
     ): IndexedLocalPath {
         val fullPath = target.toAbsolutePath().normalize().toString()
         val rel =
@@ -198,17 +305,21 @@ class LocalPathIndexService(
             } catch (_: Exception) {
                 target.fileName?.toString() ?: fullPath
             }
+        val name = target.fileName?.toString() ?: rel
         val rawLabel = if (isDirectory) "[Folder] $rel" else rel
         val label = truncateChoice(rawLabel)
-        val value =
-            if (fullPath.length <= MAX_CHOICE_CHARS) {
-                fullPath
-            } else {
-                val token = "$TOKEN_PREFIX${shortHash(fullPath)}"
-                tokenToPath[token] = fullPath
-                token
-            }
-        return IndexedLocalPath(value = value, fullPath = fullPath, label = label)
+        val token = "$TOKEN_PREFIX${shortHash(fullPath)}"
+        freshTokens[token] = fullPath
+        val value = if (fullPath.length <= MAX_CHOICE_CHARS) fullPath else token
+        return IndexedLocalPath(
+            value = value,
+            fullPath = fullPath,
+            label = label,
+            token = token,
+            name = name,
+            relativePath = rel,
+            isDirectory = isDirectory,
+        )
     }
 
     private fun truncateChoice(text: String): String =
@@ -230,7 +341,9 @@ class LocalPathIndexService(
     companion object {
         const val MAX_CHOICES = 25
         const val MAX_CHOICE_CHARS = 100
+        const val MAX_SEARCH_LIMIT = 200
         const val CACHE_TTL_MS = 5 * 60 * 1000L
+        const val COLD_START_WAIT_MS = 2_000L
         private const val MAX_INDEXED_ENTRIES = 2000
         private const val TOKEN_PREFIX = "local:"
     }

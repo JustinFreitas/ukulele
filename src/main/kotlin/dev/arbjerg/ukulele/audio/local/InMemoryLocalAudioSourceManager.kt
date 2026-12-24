@@ -82,6 +82,10 @@ class InMemoryLocalAudioSourceManager(
         }
 
         return when {
+            file.isFile && isM3uPlaylist(file) -> {
+                loadM3uPlaylist(normalizedPath, file)
+            }
+
             file.isFile -> {
                 val effectiveRef = AudioReference(file.path, reference.title)
                 handleLoadResult(detectContainerForLocalFile(effectiveRef, file))
@@ -95,6 +99,122 @@ class InMemoryLocalAudioSourceManager(
                 null
             }
         }
+    }
+
+    internal data class M3uParseResult(
+        val allowedFiles: List<Path>,
+        val rejectedEntries: List<String>,
+    )
+
+    internal fun parseAndValidateM3u(
+        playlistPath: Path,
+        maxEntries: Int = botProps.maxFolderTracks.coerceIn(1, 5000),
+    ): M3uParseResult {
+        val parentDir = playlistPath.toAbsolutePath().normalize().parent
+        val rawLines =
+            try {
+                Files.readAllLines(playlistPath, java.nio.charset.StandardCharsets.UTF_8)
+            } catch (e: IOException) {
+                throw FriendlyException("Failed to read playlist file.", SUSPICIOUS, e)
+            }
+        val allowedFiles = mutableListOf<Path>()
+        val rejected = mutableListOf<String>()
+
+        for ((idx, rawLine) in rawLines.withIndex()) {
+            if (allowedFiles.size >= maxEntries) break
+            val cleanedLine = (if (idx == 0) rawLine.removePrefix("\uFEFF") else rawLine).trim()
+            if (cleanedLine.isEmpty() || cleanedLine.startsWith("#")) continue
+            val entry = LocalPathInputUtils.stripWrappingQuotesAndAngles(cleanedLine)
+            if (entry.isEmpty()) continue
+            if (LocalPathInputUtils.isRemoteUrlOrSearch(entry)) {
+                rejected.add(entry)
+                log.debug("Skipping non-local entry in M3U playlist {}: {}", playlistPath, entry)
+                continue
+            }
+            if (LocalPathInputUtils.isWindowsDeviceNamespace(entry)) {
+                rejected.add(entry)
+                log.warn("Rejected device namespace entry in M3U playlist {}: {}", playlistPath, entry)
+                continue
+            }
+
+            val resolvedPath =
+                try {
+                    val parsed = Path.of(entry)
+                    if (parsed.isAbsolute || LocalPathInputUtils.isUncPath(entry)) {
+                        LocalPathInputUtils.toNormalizedPathOrNull(entry)
+                    } else {
+                        parentDir?.resolve(parsed)?.normalize()
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            if (resolvedPath == null) {
+                rejected.add(entry)
+                continue
+            }
+            val denial =
+                LocalPathInputUtils.checkPathAccess(
+                    source = resolvedPath.toString(),
+                    botProps = botProps,
+                    isDiscordInvoker = false,
+                    invokerId = null,
+                )
+            if (denial != null) {
+                rejected.add(entry)
+                log.warn("Rejected M3U playlist entry '{}' in {}: {}", entry, playlistPath, denial)
+                continue
+            }
+            val ext =
+                resolvedPath.fileName
+                    ?.toString()
+                    ?.substringAfterLast('.', "")
+                    ?.lowercase(Locale.ROOT)
+            if (ext == "m3u" || ext == "m3u8") {
+                log.debug("Skipping nested M3U playlist entry {} in {}", resolvedPath, playlistPath)
+                continue
+            }
+            allowedFiles.add(resolvedPath)
+        }
+        return M3uParseResult(allowedFiles = allowedFiles, rejectedEntries = rejected)
+    }
+
+    private fun loadM3uPlaylist(
+        playlistPath: Path,
+        playlistFile: File,
+    ): AudioItem? {
+        val parsed = parseAndValidateM3u(playlistPath)
+        if (parsed.allowedFiles.isEmpty()) {
+            if (parsed.rejectedEntries.isNotEmpty()) {
+                throw FriendlyException(
+                    "All entries in playlist '${playlistFile.name}' were rejected by path access policy.",
+                    FriendlyException.Severity.COMMON,
+                    null,
+                )
+            }
+            return null
+        }
+
+        val loadedTracks = ArrayList<AudioTrack>(parsed.allowedFiles.size)
+        for (entryPath in parsed.allowedFiles) {
+            val candidateFile = entryPath.toFile()
+            if (!candidateFile.isFile || !candidateFile.canRead()) {
+                log.debug("Skipping missing or unreadable M3U entry: {}", candidateFile.path)
+                continue
+            }
+            try {
+                val ref = AudioReference(candidateFile.path, null)
+                val result = detectContainerForLocalFile(ref, candidateFile)
+                val item = handleLoadResult(result)
+                if (item is AudioTrack) {
+                    loadedTracks.add(item)
+                }
+            } catch (e: Exception) {
+                log.warn("Skipping unreadable track in M3U playlist {}: {}", candidateFile.path, e.message)
+            }
+        }
+        if (loadedTracks.isEmpty()) return null
+        val playlistName = playlistFile.nameWithoutExtension.ifEmpty { playlistFile.name }
+        return BasicAudioPlaylist(playlistName, loadedTracks, null, false)
     }
 
     private fun detectContainerForLocalFile(
@@ -281,5 +401,10 @@ class InMemoryLocalAudioSourceManager(
     companion object {
         private const val FOLDER_PROBE_THREADS = 4
         private const val FOLDER_PROBE_DEADLINE_SECONDS = 38L
+
+        fun isM3uPlaylist(file: File): Boolean {
+            val ext = file.extension.lowercase(Locale.ROOT)
+            return ext == "m3u" || ext == "m3u8"
+        }
     }
 }

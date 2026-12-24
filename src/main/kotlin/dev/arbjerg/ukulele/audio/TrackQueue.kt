@@ -19,6 +19,11 @@ class TrackQueue {
         synchronized(queue) { queue.add(0, track) }
     }
 
+    fun addAllFirst(tracks: List<AudioTrack>) {
+        if (tracks.isEmpty()) return
+        synchronized(queue) { queue.addAll(0, tracks) }
+    }
+
     fun take() = synchronized(queue) { queue.removeFirstOrNull() }
 
     fun clear() = synchronized(queue) { queue.clear() }

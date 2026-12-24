@@ -22,6 +22,15 @@ data class CacheStatsDto(
     val prefetchingCount: Int,
 )
 
+data class PlayerEventDto(
+    val id: String,
+    val type: String = "ERROR",
+    val code: String,
+    val source: String?,
+    val message: String,
+    val timestampMs: Long,
+)
+
 data class PlayerStatusDto(
     val guildId: String,
     @get:com.fasterxml.jackson.annotation.JsonProperty("isPaused")
@@ -41,6 +50,12 @@ data class PlayerStatusDto(
     @get:com.fasterxml.jackson.annotation.JsonProperty("isFadedOut")
     val isFadedOut: Boolean = false,
     val cacheStats: CacheStatsDto? = null,
+    val historySize: Int = 0,
+    val canGoPrevious: Boolean = false,
+    @get:com.fasterxml.jackson.annotation.JsonProperty("isDucked")
+    val isDucked: Boolean = false,
+    val lastError: PlayerEventDto? = null,
+    val activePresetId: Long? = null,
 )
 
 data class TrackDto(
@@ -83,6 +98,7 @@ data class PlayRequest(
     val channelId: String? = null,
     val fadeIn: Boolean? = null,
     val allowEmptyChannel: Boolean = true,
+    val playNext: Boolean = false,
 )
 
 data class ResumeRequest(
@@ -92,6 +108,15 @@ data class ResumeRequest(
 
 data class SkipRequest(
     val index: Int? = null,
+    val fade: Boolean? = null,
+)
+
+data class PreviousRequest(
+    val force: Boolean = false,
+)
+
+data class DuckRequest(
+    val duck: Boolean? = null,
 )
 
 data class VolumeRequest(
@@ -149,6 +174,15 @@ data class CacheDiagnosticsDto(
     val entryCount: Int,
 )
 
+data class CipherHealthDto(
+    val configured: Boolean,
+    val endpoint: String? = null,
+    val ok: Boolean? = null,
+    val latencyMs: Long? = null,
+    val error: String? = null,
+    val checkedAtEpochMs: Long? = null,
+)
+
 data class DiagnosticsDto(
     val version: String,
     val uptimeMs: Long,
@@ -157,6 +191,7 @@ data class DiagnosticsDto(
     val jvm: JvmDiagnosticsDto,
     val cache: CacheDiagnosticsDto,
     val lastCanary: PlaybackCanaryDto? = null,
+    val cipher: CipherHealthDto? = null,
 )
 
 data class PlaybackCanaryDto(
@@ -166,4 +201,60 @@ data class PlaybackCanaryDto(
     val source: String,
     val error: String?,
     val checkedAtEpochMs: Long = System.currentTimeMillis(),
+)
+
+data class LibraryItemDto(
+    val token: String,
+    val name: String,
+    val relativePath: String,
+    @get:com.fasterxml.jackson.annotation.JsonProperty("isDirectory")
+    val isDirectory: Boolean,
+)
+
+data class LibrarySearchResponseDto(
+    val items: List<LibraryItemDto>,
+    val total: Int,
+    val offset: Int,
+    val limit: Int,
+    val hasMore: Boolean,
+    val indexedCount: Int,
+)
+
+data class SearchResultDto(
+    val title: String,
+    val author: String,
+    val uri: String,
+    val duration: Long,
+)
+
+data class ScenePresetDto(
+    val id: Long,
+    val guildId: String,
+    val name: String,
+    val tracks: String,
+    val volume: Int?,
+    val repeatTrack: Boolean,
+    val queueLooping: Boolean,
+    val trackFade: Boolean,
+    @get:com.fasterxml.jackson.annotation.JsonProperty("isDucked")
+    val isDucked: Boolean,
+    val updatedAt: Long,
+)
+
+data class ScenePresetRequest(
+    val name: String,
+    val tracks: String,
+    val volume: Int? = null,
+    val repeatTrack: Boolean = false,
+    val queueLooping: Boolean = true,
+    val trackFade: Boolean = true,
+    @get:com.fasterxml.jackson.annotation.JsonProperty("isDucked")
+    @param:com.fasterxml.jackson.annotation.JsonProperty("isDucked")
+    val isDucked: Boolean = false,
+)
+
+data class ActivatePresetRequest(
+    val channelId: String? = null,
+    val fade: Boolean = true,
+    val allowEmptyChannel: Boolean = true,
 )

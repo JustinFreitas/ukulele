@@ -60,6 +60,7 @@ class DiagnosticsController(
                     entryCount = cacheStats.pinnedCount + cacheStats.lruCount,
                 ),
             lastCanary = playbackCanaryService.latest(),
+            cipher = playbackCanaryService.latestCipher(),
         )
     }
 

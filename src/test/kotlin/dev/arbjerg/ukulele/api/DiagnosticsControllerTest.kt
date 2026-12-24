@@ -167,4 +167,134 @@ class DiagnosticsControllerTest {
             assertEquals(AudioLoadOutcome.TimedOut, outcome)
             verify(future).cancel(true)
         }
+
+    @Test
+    fun `sanitizeEndpoint strips path, query, and userinfo keeping only scheme host port`() {
+        assertEquals(
+            "https://cipher.example.com:8443",
+            PlaybackCanaryService.sanitizeEndpoint("https://user:secret@cipher.example.com:8443/get_sts?token=abc"),
+        )
+        assertEquals(
+            "http://127.0.0.1:8001",
+            PlaybackCanaryService.sanitizeEndpoint("http://127.0.0.1:8001/"),
+        )
+        assertNull(PlaybackCanaryService.sanitizeEndpoint("ftp://example.com"))
+        assertNull(PlaybackCanaryService.sanitizeEndpoint("not a url"))
+    }
+
+    @Test
+    fun `getDiagnostics returns cipher health without blocking and never exposes password`() =
+        runBlocking {
+            val shardManager = mock(ShardManager::class.java)
+            `when`(shardManager.shards).thenReturn(emptyList())
+            val localCache = LocalFileMemoryCache(BotProps().apply { cacheLocalFilesInMemory = false })
+            cache = localCache
+
+            val props =
+                BotProps().apply {
+                    youtubeRemoteCipherUrl = "https://cipher.example.com:9000/api?key=leak"
+                    youtubeRemoteCipherPassword = "super-secret-password"
+                }
+            val audioPlayerManager = mock(AudioPlayerManager::class.java)
+            doAnswer { invocation ->
+                val handler = invocation.getArgument<AudioLoadResultHandler>(2)
+                handler.noMatches()
+                null
+            }.`when`(audioPlayerManager).loadItemOrdered(any(), anyString(), any())
+
+            val canaryService = PlaybackCanaryService(audioPlayerManager, props, shardManager)
+            var probeCalls = 0
+            canaryService.cipherProbe = { rawUrl, _, _ ->
+                probeCalls++
+                CipherHealthDto(
+                    configured = true,
+                    endpoint = PlaybackCanaryService.sanitizeEndpoint(rawUrl),
+                    ok = true,
+                    latencyMs = 42L,
+                    checkedAtEpochMs = 12345L,
+                )
+            }
+
+            val controller = DiagnosticsController(shardManager, localCache, canaryService, null)
+            // Initial GET /api/diagnostics does NOT invoke cipherProbe
+            val initial = controller.getDiagnostics()
+            assertEquals(0, probeCalls)
+            assertTrue(initial.cipher!!.configured)
+            assertEquals("https://cipher.example.com:9000", initial.cipher.endpoint)
+            assertNull(initial.cipher.ok)
+            assertFalse(initial.toString().contains("super-secret-password"))
+
+            // Running canary updates cached cipher health
+            controller.runPlaybackCanary(null)
+            assertEquals(1, probeCalls)
+            val after = controller.getDiagnostics()
+            assertEquals(true, after.cipher!!.ok)
+            assertEquals(42L, after.cipher.latencyMs)
+            assertFalse(after.toString().contains("super-secret-password"))
+        }
+
+    @Test
+    fun `scheduled canary alerts owner DM on failure with throttling and resets on recovery`() {
+        val shardManager = mock(ShardManager::class.java)
+        val jda = mock(JDA::class.java)
+        `when`(jda.status).thenReturn(JDA.Status.CONNECTED)
+        `when`(shardManager.shards).thenReturn(listOf(jda))
+        val dmChannel = mock(net.dv8tion.jda.api.entities.channel.concrete.PrivateChannel::class.java)
+        val dmAction = mock(net.dv8tion.jda.api.requests.restaction.CacheRestAction::class.java)
+        val msgAction = mock(net.dv8tion.jda.api.requests.restaction.MessageCreateAction::class.java)
+
+        @Suppress("UNCHECKED_CAST")
+        val typedDmAction =
+            dmAction as
+                net.dv8tion.jda.api.requests.restaction.CacheRestAction<
+                    net.dv8tion.jda.api.entities.channel.concrete.PrivateChannel,
+                >
+        `when`(jda.openPrivateChannelById("owner-42")).thenReturn(typedDmAction)
+        doAnswer { inv ->
+            val onSuccess = inv.getArgument<java.util.function.Consumer<net.dv8tion.jda.api.entities.channel.concrete.PrivateChannel>>(0)
+            onSuccess.accept(dmChannel)
+            null
+        }.`when`(typedDmAction).queue(any(), any())
+        `when`(dmChannel.sendMessage(anyString())).thenReturn(msgAction)
+
+        var shouldPass = false
+        val audioPlayerManager = mock(AudioPlayerManager::class.java)
+        doAnswer { invocation ->
+            val handler = invocation.getArgument<AudioLoadResultHandler>(2)
+            if (shouldPass) {
+                val track = mock(AudioTrack::class.java)
+                `when`(track.info).thenReturn(
+                    AudioTrackInfo("OK Track", "Artist", 10_000L, "id", false, DiagnosticsController.DEFAULT_CANARY_SOURCE),
+                )
+                handler.trackLoaded(track)
+            } else {
+                handler.loadFailed(FriendlyException("YouTube 403", FriendlyException.Severity.COMMON, null))
+            }
+            null
+        }.`when`(audioPlayerManager).loadItemOrdered(any(), anyString(), any())
+
+        val props = BotProps().apply { ownerId = "owner-42" }
+        var nowMs = 1_000_000L
+        val canaryService = PlaybackCanaryService(audioPlayerManager, props, shardManager)
+        canaryService.clockMillis = { nowMs }
+
+        // First failure sends DM
+        canaryService.runScheduledCanary()
+        verify(jda, org.mockito.Mockito.times(1)).openPrivateChannelById("owner-42")
+
+        // Second failure within throttle window is suppressed
+        nowMs += 60_000L
+        canaryService.runScheduledCanary()
+        verify(jda, org.mockito.Mockito.times(1)).openPrivateChannelById("owner-42")
+
+        // Recovery resets throttle so a later new failure alerts again
+        shouldPass = true
+        nowMs += 60_000L
+        canaryService.runScheduledCanary()
+
+        shouldPass = false
+        nowMs += 60_000L
+        canaryService.runScheduledCanary()
+        verify(jda, org.mockito.Mockito.times(2)).openPrivateChannelById("owner-42")
+    }
 }

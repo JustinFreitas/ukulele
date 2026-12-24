@@ -61,5 +61,19 @@ class ApiSecurityAndPublisherTest {
 
         PlayerEventPublisher(template, BotProps(useWebsockets = true)).publishUpdate("123", status)
         verify(template).convertAndSend("/topic/player/123", status)
+
+        val event =
+            PlayerEventDto(
+                id = "evt-1",
+                code = "LOAD_FAILED",
+                source = "https://example.com/bad",
+                message = "Boom",
+                timestampMs = 1000L,
+            )
+        PlayerEventPublisher(template, BotProps(useWebsockets = false)).publishEvent("123", event)
+        verify(template, never()).convertAndSend("/topic/player/123/events", event)
+
+        PlayerEventPublisher(template, BotProps(useWebsockets = true)).publishEvent("123", event)
+        verify(template).convertAndSend("/topic/player/123/events", event)
     }
 }

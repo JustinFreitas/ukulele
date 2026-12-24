@@ -12,6 +12,8 @@ data class TrackFadeConfig(
     val track: AudioTrack?,
     val initialGain: Float,
     val initialTargetGain: Float = 1.0f,
+    val initialDuckGain: Float = 1.0f,
+    val initialDuckTargetGain: Float = 1.0f,
     val fadeDurationMs: Long,
     @Volatile var filterCreated: Boolean = false,
 )
@@ -33,6 +35,7 @@ class TrackFadeFilterFactory(
         val midTrackRebuild = config.filterCreated
         config.filterCreated = true
         val initialGain = if (midTrackRebuild) config.initialTargetGain else config.initialGain
+        val initialDuckGain = if (midTrackRebuild) config.initialDuckTargetGain else config.initialDuckGain
         val initialPositionMs = effectiveTrack?.position ?: 0L
 
         val filter =
@@ -41,6 +44,8 @@ class TrackFadeFilterFactory(
                 sampleRate = format.sampleRate,
                 initialGain = initialGain,
                 initialTargetGain = config.initialTargetGain,
+                initialDuckGain = initialDuckGain,
+                initialDuckTargetGain = config.initialDuckTargetGain,
                 fadeDurationMs = config.fadeDurationMs,
                 trackDurationMs = durationMs,
                 isStream = isStream,
@@ -62,9 +67,14 @@ class TrackFadeFilter(
     isStream: Boolean,
     initialPositionMs: Long = 0L,
     private val shouldAutoFadeOutAtEof: () -> Boolean,
+    initialDuckGain: Float = 1.0f,
+    initialDuckTargetGain: Float = 1.0f,
+    duckRampDurationMs: Long = DUCK_RAMP_DURATION_MS,
 ) : FloatPcmAudioFilter {
     private val fadeSamples = (fadeDurationMs.coerceAtLeast(1L) * sampleRate) / 1000L
     private val stepPerSample = 1.0f / fadeSamples.toFloat()
+    private val duckFadeSamples = (duckRampDurationMs.coerceAtLeast(1L) * sampleRate) / 1000L
+    private val duckStepPerSample = 1.0f / duckFadeSamples.toFloat()
     private val eofFadeStartSample =
         if (isStream || fadeDurationMs <= 0L || trackDurationMs < fadeDurationMs * 2) {
             -1L
@@ -77,6 +87,15 @@ class TrackFadeFilter(
 
     @Volatile
     var targetGain: Float = initialTargetGain.coerceIn(0.0f, 1.0f)
+
+    var duckGain: Float = initialDuckGain.coerceIn(0.0f, 1.0f)
+        private set
+
+    @Volatile
+    var duckTargetGain: Float = initialDuckTargetGain.coerceIn(0.0f, 1.0f)
+        set(value) {
+            field = value.coerceIn(0.0f, 1.0f)
+        }
 
     @Volatile
     private var fadeInOnNextSeek: Boolean = false
@@ -100,13 +119,14 @@ class TrackFadeFilter(
             eofFadingOut = shouldAutoFadeOutAtEof()
         }
 
-        val target = if (eofFadingOut) 0.0f else targetGain
-        if (currentGain == 1.0f && target == 1.0f) {
+        val fadeTarget = if (eofFadingOut) 0.0f else targetGain
+        val duckTarget = duckTargetGain
+        if (currentGain == 1.0f && fadeTarget == 1.0f && duckGain == 1.0f && duckTarget == 1.0f) {
             sampleCursor = chunkEnd
             downstream.process(input, offset, length)
             return
         }
-        if (currentGain == 0.0f && target == 0.0f) {
+        if ((currentGain == 0.0f && fadeTarget == 0.0f) || (duckGain == 0.0f && duckTarget == 0.0f)) {
             for (ch in input.indices) {
                 Arrays.fill(input[ch], offset, offset + length, 0.0f)
             }
@@ -116,12 +136,17 @@ class TrackFadeFilter(
         }
 
         for (i in 0 until length) {
-            if (currentGain < target) {
-                currentGain = (currentGain + stepPerSample).coerceAtMost(target)
-            } else if (currentGain > target) {
-                currentGain = (currentGain - stepPerSample).coerceAtLeast(target)
+            if (currentGain < fadeTarget) {
+                currentGain = (currentGain + stepPerSample).coerceAtMost(fadeTarget)
+            } else if (currentGain > fadeTarget) {
+                currentGain = (currentGain - stepPerSample).coerceAtLeast(fadeTarget)
             }
-            val g = currentGain
+            if (duckGain < duckTarget) {
+                duckGain = (duckGain + duckStepPerSample).coerceAtMost(duckTarget)
+            } else if (duckGain > duckTarget) {
+                duckGain = (duckGain - duckStepPerSample).coerceAtLeast(duckTarget)
+            }
+            val g = currentGain * duckGain
             if (g < 1.0f) {
                 for (ch in input.indices) {
                     input[ch][offset + i] *= g
@@ -150,4 +175,9 @@ class TrackFadeFilter(
     override fun flush() {}
 
     override fun close() {}
+
+    companion object {
+        const val DUCK_GAIN: Float = 0.25f
+        const val DUCK_RAMP_DURATION_MS: Long = 350L
+    }
 }

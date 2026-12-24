@@ -8,6 +8,7 @@ import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackEndReason
 import com.sedmelluq.discord.lavaplayer.track.playback.MutableAudioFrame
+import dev.arbjerg.ukulele.api.PlayerEventDto
 import dev.arbjerg.ukulele.api.PlayerEventPublisher
 import dev.arbjerg.ukulele.api.PlayerStatusDto
 import dev.arbjerg.ukulele.api.toDto
@@ -27,9 +28,11 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 import java.nio.Buffer
 import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Matcher
@@ -67,6 +70,29 @@ class Player(
 
     private val guildId = guildProperties.guildId
     private val queue = TrackQueue()
+    private val history = ArrayDeque<AudioTrack>()
+
+    @Volatile
+    private var suppressHistoryFor: AudioTrack? = null
+
+    @Volatile
+    private var suppressStopTakeFor: AudioTrack? = null
+
+    @Volatile
+    var lastError: PlayerEventDto? = null
+        private set
+
+    @Volatile
+    var activePresetId: Long? = null
+
+    private val suppressPublish = AtomicBoolean(false)
+
+    val activeLastError: PlayerEventDto?
+        get() =
+            lastError?.takeIf {
+                val age = clockMillis() - it.timestampMs
+                age in 0..LAST_ERROR_TTL_MS
+            }
 
     @Volatile
     private var activeFadeConfig: TrackFadeConfig? = null
@@ -105,6 +131,9 @@ class Player(
                 activeFadeFilter = filter
                 if (isFadedOut) {
                     filter.targetGain = 0.0f
+                }
+                if (isDucked) {
+                    filter.duckTargetGain = TrackFadeFilter.DUCK_GAIN
                 }
             },
         )
@@ -191,7 +220,44 @@ class Player(
             addAll(queue.tracks)
         }
 
+    val historySize: Int get() = synchronized(playLock) { history.size }
+
+    val canGoPrevious: Boolean
+        get() =
+            synchronized(playLock) {
+                val playing = player.playingTrack
+                history.isNotEmpty() || (playing != null && effectivePosition(playing) > PREVIOUS_RESTART_THRESHOLD_MS)
+            }
+
+    fun emitErrorEvent(
+        code: String,
+        source: String?,
+        message: String,
+    ) {
+        val event =
+            PlayerEventDto(
+                id = UUID.randomUUID().toString(),
+                type = "ERROR",
+                code = code,
+                source = source?.let { TextUtils.truncate(it, 160) },
+                message = TextUtils.truncate(message, 300),
+                timestampMs = clockMillis(),
+            )
+        lastError = event
+        beans.publisher.publishEvent(guildId.toString(), event)
+        publishState()
+    }
+
+    private fun pushHistory(track: AudioTrack) {
+        val clone = track.cloneWithUserData()
+        if (history.size >= MAX_HISTORY_SIZE) {
+            history.removeFirst()
+        }
+        history.addLast(clone)
+    }
+
     private fun publishState() {
+        if (suppressPublish.get()) return
         val current = currentTrack
         val cache = beans.localFileCache
         val connectedChannelId =
@@ -224,6 +290,11 @@ class Player(
                 trackFade = trackFade,
                 isFadedOut = isFadedOut,
                 cacheStats = cache?.getStats(activeTracksForCacheSnapshot()),
+                historySize = historySize,
+                canGoPrevious = canGoPrevious,
+                isDucked = isDucked,
+                lastError = activeLastError,
+                activePresetId = activePresetId,
             )
         beans.publisher.publishUpdate(guildId.toString(), dto)
         onStateChanged?.invoke(guildId)
@@ -366,6 +437,25 @@ class Player(
         private set
 
     @Volatile
+    private var ducked: Boolean = false
+
+    var isDucked: Boolean
+        get() = ducked
+        set(value) {
+            ducked = value
+            val targetDuck = if (value) TrackFadeFilter.DUCK_GAIN else 1.0f
+            activeFadeFilter?.duckTargetGain = targetDuck
+            activeFadeConfig = activeFadeConfig?.copy(initialDuckTargetGain = targetDuck)
+            publishState()
+        }
+
+    fun setDuck(duck: Boolean? = null): Boolean {
+        val next = duck ?: !isDucked
+        isDucked = next
+        return next
+    }
+
+    @Volatile
     var showQueueOnSkip: Boolean = beans.botProps.showQueueOnSkip
 
     @Volatile
@@ -447,7 +537,67 @@ class Player(
         return started
     }
 
-    fun skip(range: IntRange): List<AudioTrack> {
+    fun addFirst(vararg tracks: AudioTrack): Boolean {
+        if (tracks.isEmpty()) return false
+        queueEpoch.incrementAndGet()
+        var started = false
+        synchronized(playLock) {
+            queue.addAllFirst(tracks.toList())
+            if (player.playingTrack == null) {
+                clearVoiceDisconnectAutoPause()
+                val next = queue.take()
+                if (next != null) {
+                    player.isPaused = false
+                    player.playTrack(next)
+                    started = true
+                }
+            }
+        }
+        beans.localFileCache?.reconcileAndPrefetch()
+        publishState()
+        return started
+    }
+
+    fun previous(force: Boolean = false): Boolean {
+        val playing = player.playingTrack
+        if (playing != null && effectivePosition(playing) > PREVIOUS_RESTART_THRESHOLD_MS && !force) {
+            val targetPos =
+                if (activeTrackStartOffsetMs > 0L && (playing.duration <= 0L || activeTrackStartOffsetMs < playing.duration)) {
+                    activeTrackStartOffsetMs
+                } else {
+                    0L
+                }
+            seek(targetPos)
+            return true
+        }
+
+        val prevTrack: AudioTrack
+        synchronized(playLock) {
+            prevTrack = history.removeLastOrNull() ?: return false
+            cancelPendingSkip()
+            cancelPendingSeek()
+            val currentPlaying = player.playingTrack
+            if (currentPlaying != null) {
+                suppressHistoryFor = currentPlaying
+                suppressStopTakeFor = currentPlaying
+                queue.addFirst(currentPlaying.cloneWithUserData())
+            }
+            queueEpoch.incrementAndGet()
+            clearVoiceDisconnectAutoPause()
+            player.isPaused = false
+            player.playTrack(prevTrack)
+        }
+        beans.localFileCache?.reconcileAndPrefetch()
+        publishState()
+        return true
+    }
+
+    fun skip(range: IntRange): List<AudioTrack> = skip(range, forceFade = false)
+
+    fun skip(
+        range: IntRange,
+        forceFade: Boolean,
+    ): List<AudioTrack> {
         val rangeFirst = range.first.coerceAtMost(queue.size)
         val rangeLast = range.last.coerceAtMost(queue.size)
         val skipped = mutableListOf<AudioTrack>()
@@ -477,11 +627,12 @@ class Player(
             }
         }
         if (skipped.isNotEmpty() && skipped.first() == player.playingTrack) {
+            val expectedTrack = skipped.first()
             val wasWaitingForSkipFade = cancelledSkip != null
             val wasWaitingForSeekFade = cancelPendingSeek() != null
             val filter = activeFadeFilter
-            if (!wasWaitingForSkipFade && !wasWaitingForSeekFade && trackFade && !isFadedOut && !player.isPaused && filter != null) {
-                val expectedTrack = player.playingTrack
+            val shouldFadeSkip = trackFade || forceFade
+            if (!wasWaitingForSkipFade && !wasWaitingForSeekFade && shouldFadeSkip && !isFadedOut && !player.isPaused && filter != null) {
                 filter.targetGain = 0.0f
                 val pendingRef = AtomicReference<PendingSkip?>(null)
                 val scheduled =
@@ -492,6 +643,12 @@ class Player(
                                 pendingSkip.compareAndSet(currentPending, null)
                             }
                             if (player.playingTrack === expectedTrack) {
+                                synchronized(playLock) {
+                                    if (suppressHistoryFor !== expectedTrack) {
+                                        pushHistory(expectedTrack)
+                                        suppressHistoryFor = expectedTrack
+                                    }
+                                }
                                 isFadedOut = true
                                 player.stopTrack()
                             }
@@ -505,6 +662,12 @@ class Player(
                 beans.localFileCache?.reconcileAndPrefetch()
                 publishState()
             } else {
+                synchronized(playLock) {
+                    if (suppressHistoryFor !== expectedTrack) {
+                        pushHistory(expectedTrack)
+                        suppressHistoryFor = expectedTrack
+                    }
+                }
                 // Stopping the currently playing track will handle its removal from the queue.
                 player.stopTrack()
                 beans.localFileCache?.reconcileAndPrefetch()
@@ -577,6 +740,104 @@ class Player(
         publishState()
     }
 
+    fun applyPreset(
+        tracks: List<AudioTrack>,
+        presetId: Long,
+        volume: Int?,
+        repeatTrack: Boolean,
+        queueLooping: Boolean,
+        trackFade: Boolean,
+        isDucked: Boolean,
+        fade: Boolean,
+    ) {
+        val currentPlaying: AudioTrack?
+        val shouldFadeTransition: Boolean
+        val filter = activeFadeFilter
+        suppressPublish.set(true)
+        try {
+            cancelPendingSkip()
+            cancelPendingSeek()
+            pendingLabelVolume = null
+            lastError = null
+            this.repeatTrack = repeatTrack
+            this.queueLooping = queueLooping
+            this.trackFade = trackFade
+            this.ducked = isDucked
+            val targetDuck = if (isDucked) TrackFadeFilter.DUCK_GAIN else 1.0f
+            activeFadeFilter?.duckTargetGain = targetDuck
+            activeFadeConfig = activeFadeConfig?.copy(initialDuckTargetGain = targetDuck)
+            if (volume != null) {
+                this.volume = volume
+            }
+            activePresetId = presetId
+
+            synchronized(playLock) {
+                queue.clear()
+                if (tracks.isNotEmpty()) {
+                    queue.add(*tracks.toTypedArray())
+                }
+                queueEpoch.incrementAndGet()
+                currentPlaying = player.playingTrack
+                shouldFadeTransition =
+                    fade &&
+                    currentPlaying != null &&
+                    !player.isPaused &&
+                    !isFadedOut &&
+                    filter != null &&
+                    tracks.isNotEmpty()
+
+                if (tracks.isEmpty()) {
+                    if (currentPlaying != null) {
+                        suppressHistoryFor = currentPlaying
+                        suppressStopTakeFor = currentPlaying
+                        player.stopTrack()
+                    }
+                } else if (shouldFadeTransition) {
+                    val activeFilter = requireNotNull(filter)
+                    val outgoingTrack = requireNotNull(currentPlaying)
+                    suppressHistoryFor = outgoingTrack
+                    activeFilter.targetGain = 0.0f
+                    val pendingRef = AtomicReference<PendingSkip?>(null)
+                    val scheduled =
+                        skipFadeScheduler.schedule(
+                            {
+                                val currentPending = pendingRef.get()
+                                if (currentPending != null) {
+                                    pendingSkip.compareAndSet(currentPending, null)
+                                }
+                                if (player.playingTrack === outgoingTrack) {
+                                    isFadedOut = true
+                                    player.stopTrack()
+                                }
+                            },
+                            fadeDurationMs,
+                            TimeUnit.MILLISECONDS,
+                        )
+                    val entry = PendingSkip(outgoingTrack, scheduled)
+                    pendingRef.set(entry)
+                    pendingSkip.set(entry)
+                } else {
+                    val next = queue.take()
+                    if (next != null) {
+                        if (currentPlaying != null) {
+                            suppressHistoryFor = currentPlaying
+                            suppressStopTakeFor = currentPlaying
+                        } else if (fade) {
+                            isFadeInArmed = true
+                        }
+                        clearVoiceDisconnectAutoPause()
+                        player.isPaused = false
+                        player.playTrack(next)
+                    }
+                }
+            }
+        } finally {
+            suppressPublish.set(false)
+        }
+        beans.localFileCache?.reconcileAndPrefetch()
+        publishState()
+    }
+
     fun stop() {
         queueEpoch.incrementAndGet()
         clearVoiceDisconnectAutoPause()
@@ -584,7 +845,13 @@ class Player(
         cancelPendingSeek()
         pendingLabelVolume = null
         isFadedOut = false
+        ducked = false
         activeFadeFilter = null
+        activeFadeConfig = null
+        suppressHistoryFor = null
+        suppressStopTakeFor = null
+        lastError = null
+        activePresetId = null
         queue.clear()
         player.stopTrack()
         beans.localFileCache?.reconcileAndPrefetch()
@@ -725,12 +992,15 @@ class Player(
         }
 
         val shouldStreamFadeIn = (trackFade || isFadeInArmed || wasFadedOut) && !isNaturalRepeat
+        val duckLevel = if (isDucked) TrackFadeFilter.DUCK_GAIN else 1.0f
         activeFadeFilter = null
         activeFadeConfig =
             TrackFadeConfig(
                 track = track,
                 initialGain = if (shouldStreamFadeIn || stayFadedOutOnRepeat) 0.0f else 1.0f,
                 initialTargetGain = if (stayFadedOutOnRepeat) 0.0f else 1.0f,
+                initialDuckGain = duckLevel,
+                initialDuckTargetGain = duckLevel,
                 fadeDurationMs = fadeDurationMs,
             )
 
@@ -824,6 +1094,14 @@ class Player(
     ) {
         cancelPendingSkip()
         cancelPendingSeek()
+        val wasHistorySuppressed = suppressHistoryFor === track
+        if (wasHistorySuppressed) {
+            suppressHistoryFor = null
+        }
+        val wasStopTakeSuppressed = suppressStopTakeFor === track
+        if (wasStopTakeSuppressed) {
+            suppressStopTakeFor = null
+        }
         if (endReason == AudioTrackEndReason.FINISHED) {
             if (repeatTrack) {
                 val clone = track.cloneWithUserData()
@@ -838,12 +1116,21 @@ class Player(
                     suppressStartOffsetFor = clone
                 }
                 queue.addFirst(clone)
-            } else if (queueLooping) {
-                queue.add(track.cloneWithUserData())
+            } else {
+                if (!wasHistorySuppressed) {
+                    synchronized(playLock) {
+                        pushHistory(track)
+                    }
+                }
+                if (queueLooping) {
+                    queue.add(track.cloneWithUserData())
+                }
             }
         }
 
-        if (!endReason.mayStartNext && endReason != AudioTrackEndReason.STOPPED) {
+        if ((!endReason.mayStartNext && endReason != AudioTrackEndReason.STOPPED) ||
+            (endReason == AudioTrackEndReason.STOPPED && wasStopTakeSuppressed)
+        ) {
             beans.localFileCache?.reconcileAndPrefetch()
             return
         }
@@ -874,6 +1161,7 @@ class Player(
         val title = TextUtils.truncate(track.info?.title ?: track.identifier, 100)
         val detail = TextUtils.truncate(exception.message ?: "Unknown error", 200)
         lastChannel?.sendMessage("Playback error on **$title**: `$detail`")?.queue()
+        emitErrorEvent(code = "TRACK_EXCEPTION", source = title, message = detail)
     }
 
     override fun onTrackStuck(
@@ -884,6 +1172,11 @@ class Player(
         log.error("Track {} got stuck after {} ms; skipping", track, thresholdMs)
         val title = TextUtils.truncate(track.info?.title ?: track.identifier, 100)
         lastChannel?.sendMessage("Track **$title** got stuck and was skipped.")?.queue()
+        emitErrorEvent(
+            code = "TRACK_STUCK",
+            source = title,
+            message = "Track '$title' got stuck after ${thresholdMs}ms and was skipped.",
+        )
         player.stopTrack()
     }
 
@@ -894,7 +1187,16 @@ class Player(
         cancelPendingSeek()
         skipFadeScheduler.shutdownNow()
         isFadedOut = false
+        ducked = false
         activeFadeFilter = null
+        activeFadeConfig = null
+        suppressHistoryFor = null
+        suppressStopTakeFor = null
+        lastError = null
+        activePresetId = null
+        synchronized(playLock) {
+            history.clear()
+        }
         queue.clear()
         player.destroy()
         beans.localFileCache?.reconcileAndPrefetch()
@@ -916,5 +1218,8 @@ class Player(
 
     companion object {
         const val VOICE_BOUNCE_WINDOW_MS = 15_000L
+        const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
+        const val MAX_HISTORY_SIZE = 30
+        const val LAST_ERROR_TTL_MS = 30_000L
     }
 }

@@ -272,4 +272,105 @@ class TrackFadeFilterTest {
         factory.buildChain(track, format, downstream)
         assertEquals(1.0f, capturedFilter.currentGain, 1e-5f)
     }
+
+    @Test
+    fun `duckGain ramps independently to 0_25f and composes with targetGain`() {
+        val downstream = CapturingFilter()
+        // sampleRate = 100 Hz, duckRampDurationMs = 100 ms => step = 0.1f per sample
+        val filter =
+            TrackFadeFilter(
+                downstream = downstream,
+                sampleRate = 100,
+                initialGain = 1.0f,
+                initialTargetGain = 1.0f,
+                fadeDurationMs = 100L,
+                trackDurationMs = 10_000L,
+                isStream = false,
+                shouldAutoFadeOutAtEof = { false },
+                duckRampDurationMs = 100L,
+            )
+
+        filter.duckTargetGain = TrackFadeFilter.DUCK_GAIN
+        filter.process(arrayOf(FloatArray(10) { 1.0f }), 0, 10)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, filter.duckGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, downstream.lastSamples!![0][9], 1e-5f)
+        assertEquals(1.0f, filter.targetGain, 1e-5f)
+
+        // Fade out while ducked goes to 0.0f without altering duckTargetGain
+        filter.targetGain = 0.0f
+        filter.process(arrayOf(FloatArray(10) { 1.0f }), 0, 10)
+        assertEquals(0.0f, downstream.lastSamples!![0][9], 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, filter.duckTargetGain, 1e-5f)
+
+        // Fade back in while still ducked returns to 0.25f, not 1.0f
+        filter.targetGain = 1.0f
+        filter.process(arrayOf(FloatArray(10) { 1.0f }), 0, 10)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, downstream.lastSamples!![0][9], 1e-5f)
+
+        // Un-ducking ramps back to 1.0f
+        filter.duckTargetGain = 1.0f
+        filter.process(arrayOf(FloatArray(10) { 1.0f }), 0, 10)
+        assertEquals(1.0f, downstream.lastSamples!![0][9], 1e-5f)
+    }
+
+    @Test
+    fun `factory preserves duck state on mid-track rebuild and prepareFadeInOnSeek preserves duckGain`() {
+        val downstream = mock(UniversalPcmAudioFilter::class.java)
+        val track = createTrack(duration = 300_000L, position = 0L)
+        val format = StandardAudioDataFormats.DISCORD_OPUS
+        var capturedFilter: TrackFadeFilter? = null
+        val config =
+            TrackFadeConfig(
+                track = track,
+                initialGain = 1.0f,
+                initialTargetGain = 1.0f,
+                initialDuckGain = TrackFadeFilter.DUCK_GAIN,
+                initialDuckTargetGain = TrackFadeFilter.DUCK_GAIN,
+                fadeDurationMs = 100L,
+            )
+        val factory =
+            TrackFadeFilterFactory(
+                configProvider = { config },
+                shouldAutoFadeOutAtEof = { false },
+            ) { capturedFilter = it }
+
+        factory.buildChain(track, format, downstream)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter!!.duckGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter.duckTargetGain, 1e-5f)
+
+        // Mid-track rebuild preserves duck state
+        factory.buildChain(track, format, downstream)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter.duckGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter.duckTargetGain, 1e-5f)
+
+        // prepareFadeInOnSeek resets only currentGain/targetGain, leaving duckGain intact
+        capturedFilter.prepareFadeInOnSeek()
+        capturedFilter.seekPerformed(5_000L, 5_000L)
+        assertEquals(0.0f, capturedFilter.currentGain, 1e-5f)
+        assertEquals(1.0f, capturedFilter.targetGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter.duckGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, capturedFilter.duckTargetGain, 1e-5f)
+    }
+
+    @Test
+    fun `eof fade-out overrides duckTargetGain to reach 0_0f`() {
+        val downstream = CapturingFilter()
+        val filter =
+            TrackFadeFilter(
+                downstream = downstream,
+                sampleRate = 100,
+                initialGain = 1.0f,
+                initialTargetGain = 1.0f,
+                fadeDurationMs = 100L,
+                trackDurationMs = 1_000L,
+                isStream = false,
+                shouldAutoFadeOutAtEof = { true },
+                initialDuckGain = TrackFadeFilter.DUCK_GAIN,
+                initialDuckTargetGain = TrackFadeFilter.DUCK_GAIN,
+            )
+
+        filter.seekPerformed(900L, 900L)
+        filter.process(arrayOf(FloatArray(10) { 1.0f }), 0, 10)
+        assertEquals(0.0f, downstream.lastSamples!![0][9], 1e-5f)
+    }
 }

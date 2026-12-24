@@ -21,7 +21,11 @@ class SeekCommandTest {
         seekable: Boolean = true,
     ): AudioTrack {
         val t = mock(AudioTrack::class.java)
-        `when`(t.info).thenReturn(AudioTrackInfo(title, "Author", length, "id-$title", false, "uri-$title"))
+        val clone = mock(AudioTrack::class.java)
+        val info = AudioTrackInfo(title, "Author", length, "id-$title", false, "uri-$title")
+        `when`(t.info).thenReturn(info)
+        `when`(clone.info).thenReturn(info)
+        `when`(t.makeClone()).thenReturn(clone)
         `when`(t.isSeekable).thenReturn(seekable)
         return t
     }

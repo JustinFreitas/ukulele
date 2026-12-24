@@ -82,8 +82,11 @@ class PlayerTest {
         // Arrange
         player.repeatTrack = true
         val track = mock(AudioTrack::class.java)
+        val clone = mock(AudioTrack::class.java)
         val info = AudioTrackInfo("Title", "Author", 1000L, "id", true, "uri")
         `when`(track.info).thenReturn(info)
+        `when`(clone.info).thenReturn(info)
+        `when`(track.makeClone()).thenReturn(clone)
         `when`(audioPlayer.playingTrack).thenReturn(track)
 
         // Act
@@ -491,10 +494,13 @@ class PlayerTest {
     @Test
     fun `onTrackEnd does not requeue when neither repeat nor loop is enabled`() {
         val ending = track("Ending")
+        val clone = track("Ending-history")
+        `when`(ending.makeClone()).thenReturn(clone)
 
         player.onTrackEnd(audioPlayer, ending, AudioTrackEndReason.FINISHED)
 
-        verify(ending, never()).makeClone()
+        assertEquals(1, player.historySize)
+        assertTrue(player.upcomingTracks.isEmpty())
         verify(audioPlayer, never()).playTrack(any())
         verify(publisher, atLeastOnce()).publishUpdate(anyMatcher(), anyMatcher())
     }
@@ -694,6 +700,252 @@ class PlayerTest {
 
         player.shuffle()
 
+        verify(publisher, times(1)).publishUpdate(anyMatcher(), anyMatcher())
+    }
+
+    private fun cloneableTrack(
+        title: String,
+        position: Long = 0L,
+        duration: Long = 60_000L,
+    ): AudioTrack {
+        val t = track(title)
+        val c = track(title)
+        `when`(t.position).thenReturn(position)
+        `when`(t.duration).thenReturn(duration)
+        `when`(t.isSeekable).thenReturn(true)
+        `when`(c.position).thenReturn(0L)
+        `when`(c.duration).thenReturn(duration)
+        `when`(c.isSeekable).thenReturn(true)
+        `when`(t.makeClone()).thenReturn(c)
+        return t
+    }
+
+    @Test
+    fun `addFirst prepends tracks preserving order and starts immediately when idle`() {
+        val t1 = cloneableTrack("T1")
+        val t2 = cloneableTrack("T2")
+        val t3 = cloneableTrack("T3")
+
+        val current = cloneableTrack("Playing")
+        `when`(audioPlayer.playingTrack).thenReturn(current)
+        player.add(t3)
+
+        val startedWhenBusy = player.addFirst(t1, t2)
+        assertFalse(startedWhenBusy)
+        assertEquals(listOf(t1, t2, t3), player.upcomingTracks)
+
+        player.stop()
+        `when`(audioPlayer.playingTrack).thenReturn(null)
+        val startedWhenIdle = player.addFirst(t1, t2)
+        assertTrue(startedWhenIdle)
+        verify(audioPlayer).playTrack(t1)
+        assertEquals(listOf(t2), player.upcomingTracks)
+    }
+
+    @Test
+    fun `history records normal forward FINISHED and skip, caps at 30, and excludes LOAD_FAILED, CLEANUP, and repeatTrack`() {
+        // repeatTrack FINISHED must NOT push to history
+        player.repeatTrack = true
+        val repeated = cloneableTrack("Repeated")
+        player.onTrackEnd(audioPlayer, repeated, AudioTrackEndReason.FINISHED)
+        assertEquals(0, player.historySize)
+        player.repeatTrack = false
+
+        // LOAD_FAILED and CLEANUP must NOT push to history
+        player.onTrackEnd(audioPlayer, cloneableTrack("Failed"), AudioTrackEndReason.LOAD_FAILED)
+        player.onTrackEnd(audioPlayer, cloneableTrack("Cleanup"), AudioTrackEndReason.CLEANUP)
+        assertEquals(0, player.historySize)
+
+        // Forward FINISHED pushes up to MAX_HISTORY_SIZE (30)
+        for (i in 1..35) {
+            player.onTrackEnd(audioPlayer, cloneableTrack("Track-$i"), AudioTrackEndReason.FINISHED)
+        }
+        assertEquals(Player.MAX_HISTORY_SIZE, player.historySize)
+
+        // activeTracksForCacheSnapshot excludes history clones
+        `when`(audioPlayer.playingTrack).thenReturn(null)
+        assertTrue(player.activeTracksForCacheSnapshot().isEmpty())
+
+        // Forward skip pushes playing track to history
+        val skipping = cloneableTrack("Skipping")
+        `when`(audioPlayer.playingTrack).thenReturn(skipping)
+        player.skip(0..0)
+        assertEquals(Player.MAX_HISTORY_SIZE, player.historySize)
+    }
+
+    @Test
+    fun `previous restarts current track when past 3s unless forced`() {
+        val prev = cloneableTrack("Prev")
+        val curr = cloneableTrack("Curr", position = 5_000L)
+        curr.userData = TrackStartOffset(offsetMs = 1_500L)
+        player.onTrackEnd(audioPlayer, prev, AudioTrackEndReason.FINISHED)
+        `when`(audioPlayer.playingTrack).thenReturn(curr)
+        player.onTrackStart(audioPlayer, curr)
+
+        assertTrue(player.canGoPrevious)
+        assertTrue(player.previous(force = false))
+        // Seeks to activeTrackStartOffsetMs (1500ms) instead of stepping back (1 from onTrackStart + 1 from previous)
+        verify(curr, times(2)).position = 1_500L
+        assertEquals(1, player.historySize)
+
+        // force = true steps back to prev and pushes curr clone onto queue head
+        assertTrue(player.previous(force = true))
+        assertEquals(0, player.historySize)
+        assertEquals(1, player.upcomingTracks.size)
+        assertEquals("Curr", player.upcomingTracks[0].info.title)
+    }
+
+    @Test
+    fun `previous pops history without triggering queueLooping tail-clone or STOPPED ping-pong`() {
+        player.queueLooping = true
+        val t1 = cloneableTrack("T1")
+        val t1Clone = t1.makeClone()
+        `when`(t1.makeClone()).thenReturn(t1Clone)
+        val t2 = cloneableTrack("T2", position = 1_000L)
+        val t2Clone = t2.makeClone()
+        `when`(t2.makeClone()).thenReturn(t2Clone)
+
+        // Simulate T1 finishing -> goes into history and tail queue (because queueLooping=true)
+        player.onTrackEnd(audioPlayer, t1, AudioTrackEndReason.FINISHED)
+        assertEquals(1, player.historySize)
+        val t3 = cloneableTrack("T3")
+        player.removeTrackAt(0) // clear t1 tail clone for crisp assertion
+        `when`(audioPlayer.playingTrack).thenReturn(t2)
+        player.add(t3)
+        org.mockito.Mockito.clearInvocations(audioPlayer)
+
+        assertTrue(player.previous(force = false))
+
+        // History popped to 0, t2Clone pushed to head ahead of t3, no extra tail clone added
+        assertEquals(0, player.historySize)
+        assertEquals(listOf(t2Clone, t3), player.upcomingTracks)
+        verify(audioPlayer).playTrack(t1Clone)
+
+        // Simulate a late STOPPED callback for t2: must NOT push t2 back to history or pop t2Clone!
+        org.mockito.Mockito.clearInvocations(audioPlayer)
+        player.onTrackEnd(audioPlayer, t2, AudioTrackEndReason.STOPPED)
+        assertEquals(0, player.historySize)
+        assertEquals(listOf(t2Clone, t3), player.upcomingTracks)
+        verify(audioPlayer, never()).playTrack(any())
+    }
+
+    @Test
+    fun `isDucked persists across onTrackStart and mid-track filter rebuilds`() {
+        val t1 = cloneableTrack("T1")
+        `when`(audioPlayer.playingTrack).thenReturn(t1)
+        player.onTrackStart(audioPlayer, t1)
+
+        val downstream = mock(com.sedmelluq.discord.lavaplayer.filter.UniversalPcmAudioFilter::class.java)
+        val format = com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats.DISCORD_OPUS
+        player.fadeFilterFactory.buildChain(t1, format, downstream)
+        assertEquals(1.0f, player.activeFadeFilter!!.duckTargetGain, 1e-5f)
+
+        assertTrue(player.setDuck(true))
+        assertTrue(player.isDucked)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, player.activeFadeFilter!!.duckTargetGain, 1e-5f)
+
+        // Mid-track filter rebuild keeps ducked state
+        player.fadeFilterFactory.buildChain(t1, format, downstream)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, player.activeFadeFilter!!.duckGain, 1e-5f)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, player.activeFadeFilter!!.duckTargetGain, 1e-5f)
+
+        // Next track start keeps ducked state
+        val t2 = cloneableTrack("T2")
+        `when`(audioPlayer.playingTrack).thenReturn(t2)
+        player.onTrackStart(audioPlayer, t2)
+        player.fadeFilterFactory.buildChain(t2, format, downstream)
+        assertTrue(player.isDucked)
+        assertEquals(TrackFadeFilter.DUCK_GAIN, player.activeFadeFilter!!.duckGain, 1e-5f)
+
+        // Toggle via setDuck(null) turns duck off
+        assertFalse(player.setDuck(null))
+        assertFalse(player.isDucked)
+        assertEquals(1.0f, player.activeFadeFilter!!.duckTargetGain, 1e-5f)
+    }
+
+    @Test
+    fun `skip with forceFade starts fade-out even when trackFade is false and falls back when paused`() {
+        player.trackFade = false
+        val t1 = cloneableTrack("T1")
+        `when`(audioPlayer.playingTrack).thenReturn(t1)
+        `when`(audioPlayer.isPaused).thenReturn(false)
+        player.onTrackStart(audioPlayer, t1)
+
+        val downstream = mock(com.sedmelluq.discord.lavaplayer.filter.UniversalPcmAudioFilter::class.java)
+        val format = com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats.DISCORD_OPUS
+        player.fadeFilterFactory.buildChain(t1, format, downstream)
+
+        player.skip(0..0, forceFade = true)
+        assertEquals(0.0f, player.activeFadeFilter!!.targetGain, 1e-5f)
+        verify(audioPlayer, never()).stopTrack()
+
+        // When paused, forceFade falls back to immediate stopTrack()
+        val t2 = cloneableTrack("T2")
+        `when`(audioPlayer.playingTrack).thenReturn(t2)
+        `when`(audioPlayer.isPaused).thenReturn(true)
+        player.onTrackStart(audioPlayer, t2)
+        player.fadeFilterFactory.buildChain(t2, format, downstream)
+
+        player.skip(0..0, forceFade = true)
+        verify(audioPlayer, times(1)).stopTrack()
+    }
+
+    @Test
+    fun `onTrackException and onTrackStuck emit error events and update lastError`() {
+        val t = cloneableTrack("Broken")
+        player.onTrackException(
+            audioPlayer,
+            t,
+            com.sedmelluq.discord.lavaplayer.tools
+                .FriendlyException("boom", com.sedmelluq.discord.lavaplayer.tools.FriendlyException.Severity.COMMON, null),
+        )
+        val captor = org.mockito.ArgumentCaptor.forClass(dev.arbjerg.ukulele.api.PlayerEventDto::class.java)
+        assertEquals("TRACK_EXCEPTION", player.lastError?.code)
+        assertEquals("boom", player.lastError?.message)
+        verify(publisher, times(1)).publishEvent(
+            org.mockito.ArgumentMatchers.eq("123") ?: "123",
+            captor.capture() ?: player.lastError!!,
+        )
+
+        player.onTrackStuck(audioPlayer, t, 5_000L)
+        assertEquals("TRACK_STUCK", player.lastError?.code)
+        verify(publisher, times(2)).publishEvent(
+            org.mockito.ArgumentMatchers.eq("123") ?: "123",
+            captor.capture() ?: player.lastError!!,
+        )
+    }
+
+    @Test
+    fun `activeLastError expires after LAST_ERROR_TTL_MS`() {
+        var nowMs = 100_000L
+        player.clockMillis = { nowMs }
+        player.emitErrorEvent(code = "LOAD_FAILED", source = "https://bad", message = "403")
+
+        assertEquals("LOAD_FAILED", player.activeLastError?.code)
+
+        // Still active at exact TTL boundary
+        nowMs += Player.LAST_ERROR_TTL_MS
+        assertEquals("LOAD_FAILED", player.activeLastError?.code)
+
+        // Expired 1ms past TTL
+        nowMs += 1L
+        assertEquals(null, player.activeLastError)
+    }
+
+    @Test
+    fun `stop resets isDucked, lastError, and activeFadeConfig without double publishing`() {
+        player.setDuck(true)
+        player.emitErrorEvent(code = "LOAD_FAILED", source = "https://bad", message = "403")
+        val t = cloneableTrack("T")
+        `when`(audioPlayer.playingTrack).thenReturn(t)
+        player.onTrackStart(audioPlayer, t)
+        org.mockito.Mockito.clearInvocations(publisher)
+
+        player.stop()
+
+        assertFalse(player.isDucked)
+        assertEquals(null, player.lastError)
+        assertEquals(null, player.activeLastError)
         verify(publisher, times(1)).publishUpdate(anyMatcher(), anyMatcher())
     }
 }

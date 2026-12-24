@@ -139,4 +139,33 @@ class WebSocketConfigTest {
         assertSame(message, result)
         verify(securityService, never()).registerFailedAttempt(org.mockito.ArgumentMatchers.anyString())
     }
+
+    @Test
+    fun `authorized SUBSCRIBE to valid guild events topic succeeds`() {
+        `when`(shardManager.getGuildById(123L)).thenReturn(mock(Guild::class.java))
+        val accessor = StompHeaderAccessor.create(StompCommand.SUBSCRIBE)
+        accessor.destination = "/topic/player/123/events"
+        accessor.sessionAttributes = mutableMapOf("clientIp" to "10.0.0.12", "authorized" to true)
+        val message = MessageBuilder.createMessage(ByteArray(0), accessor.messageHeaders)
+
+        val result = interceptor.preSend(message, mock(MessageChannel::class.java))
+
+        assertSame(message, result)
+        verify(securityService, never()).registerFailedAttempt(org.mockito.ArgumentMatchers.anyString())
+    }
+
+    @Test
+    fun `SUBSCRIBE to unknown guild sub-topic registers failed attempt`() {
+        `when`(shardManager.getGuildById(123L)).thenReturn(mock(Guild::class.java))
+        val accessor = StompHeaderAccessor.create(StompCommand.SUBSCRIBE)
+        accessor.destination = "/topic/player/123/secret"
+        accessor.sessionAttributes = mutableMapOf("clientIp" to "10.0.0.13", "authorized" to true)
+        val message = MessageBuilder.createMessage(ByteArray(0), accessor.messageHeaders)
+
+        assertThrows(MessagingException::class.java) {
+            interceptor.preSend(message, mock(MessageChannel::class.java))
+        }
+
+        verify(securityService, times(1)).registerFailedAttempt("10.0.0.13")
+    }
 }

@@ -52,6 +52,16 @@ class TrackQueueTest {
     }
 
     @Test
+    fun `addAllFirst prepends tracks preserving input order`() {
+        trackQueue.add(streamTrack)
+        trackQueue.addAllFirst(listOf(track1, track2))
+        assertEquals(3, trackQueue.size)
+        assertEquals(track1, trackQueue.get(0))
+        assertEquals(track2, trackQueue.get(1))
+        assertEquals(streamTrack, trackQueue.get(2))
+    }
+
+    @Test
     fun `duration sums only non-stream track lengths`() {
         trackQueue.add(track1, track2, streamTrack)
         assertEquals(450000L, trackQueue.duration)
