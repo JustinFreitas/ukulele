@@ -3,6 +3,7 @@ package dev.arbjerg.ukulele.api
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import dev.arbjerg.ukulele.audio.AudioLoadOutcome
+import dev.arbjerg.ukulele.audio.Player
 import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.TrackStartOffset
 import dev.arbjerg.ukulele.audio.awaitLoadItem
@@ -78,6 +79,7 @@ class PlayerController
             val player = playerRegistry.get(guild, properties)
 
             val current = player.currentTrack
+            val activeSfx = player.activeSfxTrack
             val dto =
                 PlayerStatusDto(
                     guildId = guildId.toString(),
@@ -104,6 +106,11 @@ class PlayerController
                     isDucked = player.isDucked,
                     lastError = player.activeLastError,
                     activePresetId = player.activePresetId,
+                    activeSfx =
+                        activeSfx?.toDto(
+                            positionOverride = activeSfx.position,
+                            cacheState = localFileCache?.trackCacheState(activeSfx),
+                        ),
                 )
             return dto
         }
@@ -179,6 +186,154 @@ class PlayerController
             return org.springframework.http.ResponseEntity
                 .accepted()
                 .build()
+        }
+
+        @PostMapping("/player/{guildId}/sfx")
+        fun playSfx(
+            @PathVariable guildId: Long,
+            @RequestBody body: SfxRequest,
+        ): org.springframework.http.ResponseEntity<Unit> {
+            if (body.url.isBlank()) {
+                throw ResponseStatusException(HttpStatus.BAD_REQUEST, "SFX url must not be blank")
+            }
+            val guild = shardManager.getGuildById(guildId) ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "Guild not found")
+            if (!guild.audioManager.isConnected) {
+                val targetChannel = resolveTargetChannel(guild, body.channelId)
+                if (!body.allowEmptyChannel && targetChannel != null && targetChannel.members.none { !it.user.isBot }) {
+                    throw ResponseStatusException(HttpStatus.CONFLICT, "Target voice channel has no human listeners")
+                }
+            }
+            scope.launch {
+                try {
+                    resolveAndPlaySfx(guildId, body)
+                } catch (e: Exception) {
+                    log.error("Failed to run resolveAndPlaySfx asynchronously", e)
+                }
+            }
+            return org.springframework.http.ResponseEntity
+                .accepted()
+                .build()
+        }
+
+        @PostMapping("/player/{guildId}/sfx/stop")
+        suspend fun stopSfx(
+            @PathVariable guildId: Long,
+        ) {
+            val guild = shardManager.getGuildById(guildId) ?: return
+            val properties = guildPropertiesService.getAwait(guildId)
+            playerRegistry.get(guild, properties).stopSfx()
+        }
+
+        internal suspend fun resolveAndPlaySfx(
+            guildId: Long,
+            body: SfxRequest,
+        ) {
+            val guild =
+                shardManager.getGuildById(guildId) ?: run {
+                    log.error("Guild $guildId not found for sfx request")
+                    return
+                }
+            val properties = guildPropertiesService.getAwait(guildId)
+            val player = playerRegistry.get(guild, properties)
+
+            try {
+                if (!guild.audioManager.isConnected) {
+                    val channel = resolveTargetChannel(guild, body.channelId)
+                    if (channel != null) {
+                        guild.audioManager.openAudioConnection(channel)
+                        guild.audioManager.sendingHandler = player
+                        player.lastVoiceChannelId = channel.id
+                    }
+                }
+
+                val trimmed = body.url.trim()
+                if (trimmed.isEmpty()) return
+                val parsed = LocalPathInputUtils.parsePlayIdentifier(trimmed)
+                val rawSource = parsed?.source ?: LocalPathInputUtils.stripWrappingQuotesAndAngles(trimmed)
+                val source = localPathIndexService?.resolve(rawSource) ?: rawSource
+                if (source.isEmpty()) return
+
+                val denial =
+                    LocalPathInputUtils.checkPathAccess(
+                        source = source,
+                        botProps = botProps,
+                        isDiscordInvoker = false,
+                        invokerId = null,
+                    )
+                if (denial != null) {
+                    log.warn("Denied SFX source '{}': {}", source, denial)
+                    player.emitErrorEvent(code = "PATH_DENIED", source = source, message = denial)
+                    return
+                }
+
+                val labelVolume = parsed?.queueLabel?.let { Player.parseLabelVolumePercent(it) }
+                val effectiveVolume = body.volume ?: labelVolume
+                val startOffsetMs = parsed?.startOffsetMs?.takeIf { it > 0L }
+
+                when (val outcome = apm.awaitLoadItem(source = source, orderingKey = "sfx:$source")) {
+                    is AudioLoadOutcome.Track -> {
+                        val track = outcome.track
+                        if (startOffsetMs != null && track.isSeekable && (track.duration <= 0L || startOffsetMs < track.duration)) {
+                            track.position = startOffsetMs
+                        }
+                        player.playSfx(track, effectiveVolume)
+                    }
+
+                    is AudioLoadOutcome.Playlist -> {
+                        val track = outcome.playlist.tracks.firstOrNull()
+                        if (track == null) {
+                            player.emitErrorEvent(
+                                code = "NO_MATCH",
+                                source = source,
+                                message = "Nothing found for '${TextUtils.truncate(source, 120)}'",
+                            )
+                        } else {
+                            if (startOffsetMs != null && track.isSeekable && (track.duration <= 0L || startOffsetMs < track.duration)) {
+                                track.position = startOffsetMs
+                            }
+                            player.playSfx(track, effectiveVolume)
+                        }
+                    }
+
+                    AudioLoadOutcome.NoMatch -> {
+                        log.warn("No matches found for SFX source: {}", source)
+                        player.emitErrorEvent(
+                            code = "NO_MATCH",
+                            source = source,
+                            message = "Nothing found for '${TextUtils.truncate(source, 120)}'",
+                        )
+                    }
+
+                    is AudioLoadOutcome.Failed -> {
+                        log.error("SFX load failed for source: {}", source, outcome.exception)
+                        player.emitErrorEvent(
+                            code = "LOAD_FAILED",
+                            source = source,
+                            message =
+                                "Failed to load '${TextUtils.truncate(source, 100)}': " +
+                                    TextUtils.truncate(outcome.exception?.message ?: "Unknown error", 150),
+                        )
+                    }
+
+                    AudioLoadOutcome.TimedOut -> {
+                        log.warn("Timed out loading SFX source: {}", source)
+                        player.emitErrorEvent(
+                            code = "LOAD_TIMEOUT",
+                            source = source,
+                            message = "Timed out loading '${TextUtils.truncate(source, 120)}'",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error("Failed to run resolveAndPlaySfx asynchronously for guild $guildId", e)
+                player.emitErrorEvent(
+                    code = "SFX_ERROR",
+                    source = body.url.trim().takeIf { it.isNotEmpty() },
+                    message = e.message ?: "Unexpected error while loading SFX",
+                )
+            }
         }
 
         internal suspend fun resolveAndPlay(

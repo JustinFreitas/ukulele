@@ -1,5 +1,7 @@
 package dev.arbjerg.ukulele.audio.local
 
+import dev.arbjerg.ukulele.api.LibraryBreadcrumbDto
+import dev.arbjerg.ukulele.api.LibraryBrowseResponseDto
 import dev.arbjerg.ukulele.api.LibraryItemDto
 import dev.arbjerg.ukulele.api.LibrarySearchResponseDto
 import dev.arbjerg.ukulele.config.BotProps
@@ -48,6 +50,9 @@ class LocalPathIndexService(
     private var cachedEntries: List<IndexedLocalPath> = emptyList()
 
     @Volatile
+    private var cachedRoots: List<Path> = emptyList()
+
+    @Volatile
     private var lastRefreshMs: Long = 0L
 
     data class IndexedLocalPath(
@@ -72,18 +77,7 @@ class LocalPathIndexService(
             return emptyList()
         }
 
-        val now = System.currentTimeMillis()
-        if (cachedEntries.isEmpty() || now - lastRefreshMs > CACHE_TTL_MS) {
-            val isColdStart = cachedEntries.isEmpty() && lastRefreshMs == 0L
-            triggerAsyncRefresh()
-            if (isColdStart) {
-                try {
-                    inFlightRefreshLatch?.await(COLD_START_WAIT_MS, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
-            }
-        }
+        ensureIndexLoaded()
 
         val snapshot = cachedEntries
         if (snapshot.isEmpty()) return emptyList()
@@ -124,18 +118,7 @@ class LocalPathIndexService(
             )
         }
 
-        val now = System.currentTimeMillis()
-        if (cachedEntries.isEmpty() || now - lastRefreshMs > CACHE_TTL_MS) {
-            val isColdStart = cachedEntries.isEmpty() && lastRefreshMs == 0L
-            triggerAsyncRefresh()
-            if (isColdStart) {
-                try {
-                    inFlightRefreshLatch?.await(COLD_START_WAIT_MS, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
-            }
-        }
+        ensureIndexLoaded()
 
         val snapshot = cachedEntries
         if (snapshot.isEmpty()) {
@@ -186,6 +169,149 @@ class LocalPathIndexService(
         )
     }
 
+    fun browse(parent: String = ""): LibraryBrowseResponseDto {
+        val rootCrumb = LibraryBreadcrumbDto("", LIBRARY_ROOT_NAME)
+        if (botProps.allowedLocalPaths.isEmpty()) {
+            return LibraryBrowseResponseDto(
+                parentToken = "",
+                parentName = LIBRARY_ROOT_NAME,
+                breadcrumbs = listOf(rootCrumb),
+                items = emptyList(),
+                indexedCount = 0,
+            )
+        }
+
+        ensureIndexLoaded()
+        val entries = cachedEntries
+        val tokens = tokenToPath
+        val roots = cachedRoots
+        if (roots.isEmpty()) {
+            return LibraryBrowseResponseDto(
+                parentToken = "",
+                parentName = LIBRARY_ROOT_NAME,
+                breadcrumbs = listOf(rootCrumb),
+                items = emptyList(),
+                indexedCount = entries.size,
+            )
+        }
+
+        val trimmedParent = parent.trim()
+        if (trimmedParent.isEmpty()) {
+            val items =
+                if (roots.size == 1) {
+                    childrenOf(roots.single(), entries)
+                } else {
+                    roots
+                        .map { root ->
+                            val full = root.toAbsolutePath().normalize().toString()
+                            val name = root.fileName?.toString()?.takeIf { it.isNotBlank() } ?: full
+                            LibraryItemDto(
+                                token = tokenForPath(full),
+                                name = name,
+                                relativePath = name,
+                                isDirectory = true,
+                            )
+                        }.sortedWith(browseItemComparator)
+                }
+            return LibraryBrowseResponseDto(
+                parentToken = "",
+                parentName = LIBRARY_ROOT_NAME,
+                breadcrumbs = listOf(rootCrumb),
+                items = items,
+                indexedCount = entries.size,
+            )
+        }
+
+        val resolvedStr = tokens[trimmedParent]
+        val dirPath = resolvedStr?.let { LocalPathInputUtils.toNormalizedPathOrNull(it) }
+        val owningRoot = dirPath?.let { target -> roots.firstOrNull { root -> target.startsWith(root) } }
+        if (dirPath == null || owningRoot == null || !Files.isDirectory(dirPath)) {
+            return LibraryBrowseResponseDto(
+                parentToken = trimmedParent,
+                parentName = "",
+                breadcrumbs = listOf(rootCrumb),
+                items = emptyList(),
+                indexedCount = entries.size,
+            )
+        }
+
+        val crumbs = buildBreadcrumbs(dirPath, owningRoot, multiRoot = roots.size > 1)
+        return LibraryBrowseResponseDto(
+            parentToken = trimmedParent,
+            parentName = crumbs.last().name,
+            breadcrumbs = crumbs,
+            items = childrenOf(dirPath, entries),
+            indexedCount = entries.size,
+        )
+    }
+
+    private fun childrenOf(
+        dirPath: Path,
+        entries: List<IndexedLocalPath>,
+    ): List<LibraryItemDto> {
+        val normalizedDir = dirPath.toAbsolutePath().normalize()
+        return entries
+            .filter { entry ->
+                val parentPath =
+                    try {
+                        Path
+                            .of(entry.fullPath)
+                            .toAbsolutePath()
+                            .normalize()
+                            .parent
+                    } catch (_: Exception) {
+                        null
+                    }
+                parentPath != null && parentPath == normalizedDir
+            }.map { entry ->
+                LibraryItemDto(
+                    token = entry.token,
+                    name = entry.name,
+                    relativePath = entry.relativePath,
+                    isDirectory = entry.isDirectory,
+                )
+            }.sortedWith(browseItemComparator)
+    }
+
+    private fun buildBreadcrumbs(
+        targetDir: Path,
+        root: Path,
+        multiRoot: Boolean,
+    ): List<LibraryBreadcrumbDto> {
+        val crumbs = mutableListOf(LibraryBreadcrumbDto("", LIBRARY_ROOT_NAME))
+        if (multiRoot) {
+            val fullRoot = root.toAbsolutePath().normalize().toString()
+            val rootName = root.fileName?.toString()?.takeIf { it.isNotBlank() } ?: fullRoot
+            crumbs.add(LibraryBreadcrumbDto(tokenForPath(fullRoot), rootName))
+        }
+        if (targetDir != root) {
+            val rel = root.relativize(targetDir)
+            var current = root
+            for (i in 0 until rel.nameCount) {
+                val segment = rel.getName(i)
+                current = current.resolve(segment)
+                val full = current.toAbsolutePath().normalize().toString()
+                crumbs.add(LibraryBreadcrumbDto(tokenForPath(full), segment.toString()))
+            }
+        }
+        return crumbs
+    }
+
+    private fun ensureIndexLoaded() {
+        val now = System.currentTimeMillis()
+        if (cachedEntries.isEmpty() || now - lastRefreshMs > CACHE_TTL_MS) {
+            val isColdStart = cachedEntries.isEmpty() && lastRefreshMs == 0L
+            triggerAsyncRefresh()
+            if (isColdStart) {
+                try {
+                    inFlightRefreshLatch?.await(COLD_START_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+    }
+
     fun resolve(source: String): String {
         val trimmed = source.trim()
         return if (trimmed.startsWith(TOKEN_PREFIX)) {
@@ -196,9 +322,10 @@ class LocalPathIndexService(
     }
 
     internal fun refreshNow() {
-        val (entries, freshTokens) = scanAllowedPaths()
-        tokenToPath = freshTokens
-        cachedEntries = entries
+        val scan = scanAllowedPaths()
+        tokenToPath = scan.tokens
+        cachedEntries = scan.entries
+        cachedRoots = scan.roots
         lastRefreshMs = System.currentTimeMillis()
     }
 
@@ -224,16 +351,30 @@ class LocalPathIndexService(
         }
     }
 
-    private fun scanAllowedPaths(): Pair<List<IndexedLocalPath>, Map<String, String>> {
+    private data class ScanResult(
+        val entries: List<IndexedLocalPath>,
+        val tokens: Map<String, String>,
+        val roots: List<Path>,
+    )
+
+    private fun scanAllowedPaths(): ScanResult {
         val maxEntries = (botProps.maxFolderTracks.coerceAtLeast(1) * 4).coerceAtMost(MAX_INDEXED_ENTRIES)
         val maxDepth = botProps.maxFolderDepth.coerceAtLeast(1)
         val results = mutableListOf<IndexedLocalPath>()
         val freshTokens = HashMap<String, String>()
+        val validRoots = mutableListOf<Path>()
+        val seenRoots = HashSet<Path>()
 
         for (rawRoot in botProps.allowedLocalPaths) {
-            if (results.size >= maxEntries) break
             val rootPath = LocalPathInputUtils.toNormalizedPathOrNull(rawRoot) ?: continue
             if (!Files.exists(rootPath) || !Files.isDirectory(rootPath)) continue
+            if (!seenRoots.add(rootPath)) continue
+
+            val fullRoot = rootPath.toAbsolutePath().normalize().toString()
+            freshTokens[tokenForPath(fullRoot)] = fullRoot
+            validRoots.add(rootPath)
+
+            if (results.size >= maxEntries) continue
 
             val visitedDirs = HashSet<Path>()
             try {
@@ -289,7 +430,7 @@ class LocalPathIndexService(
                 log.warn("Error scanning allowed local path '{}'", rawRoot, t)
             }
         }
-        return results to freshTokens
+        return ScanResult(entries = results, tokens = freshTokens, roots = validRoots)
     }
 
     private fun buildEntry(
@@ -308,7 +449,7 @@ class LocalPathIndexService(
         val name = target.fileName?.toString() ?: rel
         val rawLabel = if (isDirectory) "[Folder] $rel" else rel
         val label = truncateChoice(rawLabel)
-        val token = "$TOKEN_PREFIX${shortHash(fullPath)}"
+        val token = tokenForPath(fullPath)
         freshTokens[token] = fullPath
         val value = if (fullPath.length <= MAX_CHOICE_CHARS) fullPath else token
         return IndexedLocalPath(
@@ -329,6 +470,8 @@ class LocalPathIndexService(
             text.take(MAX_CHOICE_CHARS - 3) + "..."
         }
 
+    private fun tokenForPath(fullPath: String): String = "$TOKEN_PREFIX${shortHash(fullPath)}"
+
     private fun shortHash(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8))
         return digest.take(6).joinToString("") { "%02x".format(it) }
@@ -346,5 +489,14 @@ class LocalPathIndexService(
         const val COLD_START_WAIT_MS = 2_000L
         private const val MAX_INDEXED_ENTRIES = 2000
         private const val TOKEN_PREFIX = "local:"
+        private const val LIBRARY_ROOT_NAME = "Library"
+        private val browseItemComparator =
+            Comparator<LibraryItemDto> { a, b ->
+                if (a.isDirectory != b.isDirectory) {
+                    if (a.isDirectory) -1 else 1
+                } else {
+                    LocalPathInputUtils.naturalStringComparator.compare(a.name, b.name)
+                }
+            }
     }
 }

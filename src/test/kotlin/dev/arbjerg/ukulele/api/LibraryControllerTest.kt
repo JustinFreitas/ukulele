@@ -213,4 +213,106 @@ class LibraryControllerTest {
             val controller = LibraryController(apm, null)
             assertTrue(controller.searchRemote("broken", limit = 5).isEmpty())
         }
+
+    @Test
+    fun `LocalPathIndexService browse sorts dirs first with natural order and builds breadcrumbs`() {
+        val ambience = tempDir.resolve("Ambience")
+        val combat = tempDir.resolve("Combat")
+        val nested = ambience.resolve("Tavern")
+        Files.createDirectories(nested)
+        Files.createDirectories(combat)
+        Files.writeString(tempDir.resolve("track_10.mp3"), "dummy")
+        Files.writeString(tempDir.resolve("track_2.mp3"), "dummy")
+        Files.writeString(nested.resolve("lute.mp3"), "dummy")
+
+        val props = BotProps(allowedLocalPaths = listOf(tempDir.toString()))
+        val index = LocalPathIndexService(props)
+        try {
+            index.refreshNow()
+
+            val root = index.browse("")
+            assertEquals("", root.parentToken)
+            assertEquals("Library", root.parentName)
+            assertEquals(listOf(LibraryBreadcrumbDto("", "Library")), root.breadcrumbs)
+            assertEquals(
+                listOf("Ambience", "Combat", "track_2.mp3", "track_10.mp3"),
+                root.items.map { it.name },
+            )
+            assertTrue(root.items[0].isDirectory)
+            assertTrue(root.items[1].isDirectory)
+            assertFalse(root.items[2].isDirectory)
+
+            val ambienceToken = root.items[0].token
+            val ambienceResp = index.browse(ambienceToken)
+            assertEquals(ambienceToken, ambienceResp.parentToken)
+            assertEquals("Ambience", ambienceResp.parentName)
+            assertEquals(listOf("Library", "Ambience"), ambienceResp.breadcrumbs.map { it.name })
+            assertEquals(listOf("Tavern"), ambienceResp.items.map { it.name })
+
+            val tavernToken = ambienceResp.items.single().token
+            val tavernResp = index.browse(tavernToken)
+            assertEquals(listOf("Library", "Ambience", "Tavern"), tavernResp.breadcrumbs.map { it.name })
+            assertEquals(listOf("lute.mp3"), tavernResp.items.map { it.name })
+
+            val unknownResp = index.browse("local:doesnotexist")
+            assertTrue(unknownResp.items.isEmpty())
+            assertEquals(listOf(LibraryBreadcrumbDto("", "Library")), unknownResp.breadcrumbs)
+
+            val fileResp = index.browse(tavernResp.items.single().token)
+            assertTrue(fileResp.items.isEmpty())
+        } finally {
+            index.destroy()
+        }
+    }
+
+    @Test
+    fun `LocalPathIndexService browse supports multiple roots and root tokens`() {
+        val rootA = tempDir.resolve("Music")
+        val rootB = tempDir.resolve("SFX")
+        Files.createDirectories(rootA)
+        Files.createDirectories(rootB)
+        Files.writeString(rootA.resolve("theme.mp3"), "dummy")
+        Files.writeString(rootB.resolve("gong.mp3"), "dummy")
+
+        val props = BotProps(allowedLocalPaths = listOf(rootA.toString(), rootB.toString()))
+        val index = LocalPathIndexService(props)
+        try {
+            index.refreshNow()
+
+            val top = index.browse("")
+            assertEquals(listOf("Music", "SFX"), top.items.map { it.name })
+            assertTrue(top.items.all { it.isDirectory })
+
+            val sfxToken = top.items[1].token
+            assertEquals(rootB.toAbsolutePath().normalize().toString(), index.resolve(sfxToken))
+
+            val sfxResp = index.browse(sfxToken)
+            assertEquals(listOf("Library", "SFX"), sfxResp.breadcrumbs.map { it.name })
+            assertEquals(listOf("gong.mp3"), sfxResp.items.map { it.name })
+        } finally {
+            index.destroy()
+        }
+    }
+
+    @Test
+    fun `browseLibrary delegates to LocalPathIndexService and returns empty when absent`() {
+        val apm = mock(AudioPlayerManager::class.java)
+        val noIndexController = LibraryController(apm, null)
+        val emptyResp = noIndexController.browseLibrary("")
+        assertTrue(emptyResp.items.isEmpty())
+        assertEquals(listOf(LibraryBreadcrumbDto("", "Library")), emptyResp.breadcrumbs)
+
+        val index = mock(LocalPathIndexService::class.java)
+        val expected =
+            LibraryBrowseResponseDto(
+                parentToken = "local:dir1",
+                parentName = "FX",
+                breadcrumbs = listOf(LibraryBreadcrumbDto("", "Library"), LibraryBreadcrumbDto("local:dir1", "FX")),
+                items = listOf(LibraryItemDto("local:f1", "Rain.mp3", "FX/Rain.mp3", false)),
+                indexedCount = 1,
+            )
+        `when`(index.browse("local:dir1")).thenReturn(expected)
+        val controller = LibraryController(apm, index)
+        assertEquals(expected, controller.browseLibrary("local:dir1"))
+    }
 }

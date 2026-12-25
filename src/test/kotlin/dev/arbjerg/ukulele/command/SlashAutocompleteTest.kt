@@ -3,17 +3,21 @@ package dev.arbjerg.ukulele.command
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
+import dev.arbjerg.ukulele.api.ScenePresetActivator
 import dev.arbjerg.ukulele.audio.Player
 import dev.arbjerg.ukulele.audio.PlayerRegistry
 import dev.arbjerg.ukulele.audio.local.LocalPathIndexService
 import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildPropertiesService
+import dev.arbjerg.ukulele.data.ScenePresetEntity
+import dev.arbjerg.ukulele.data.ScenePresetService
 import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.jda.Command
 import dev.arbjerg.ukulele.jda.CommandContext
 import dev.arbjerg.ukulele.jda.CommandManager
 import dev.arbjerg.ukulele.jda.CommandScope
 import dev.arbjerg.ukulele.jda.EventHandler
+import kotlinx.coroutines.runBlocking
 import net.dv8tion.jda.api.entities.Guild
 import net.dv8tion.jda.api.entities.Member
 import net.dv8tion.jda.api.entities.User
@@ -212,6 +216,60 @@ class SlashAutocompleteTest {
         seekCmd.onAutoComplete(emptyEvent)
         verify(emptyEvent).replyChoices(emptyCaptor.capture())
         assertTrue(emptyCaptor.value.isEmpty())
+    }
+
+    @Test
+    fun `SceneCommand enables autocomplete, ranks prefix before substring, caps 25, truncates 100, and ignores non-args`() {
+        val presetService = mock(ScenePresetService::class.java)
+        val activator = mock(ScenePresetActivator::class.java)
+        val cmd = SceneCommand(presetService, activator)
+
+        assertTrue(
+            cmd
+                .buildSlashData()
+                .options
+                .single { it.name == "args" }
+                .isAutoComplete,
+        )
+
+        val longName = "Tavern " + "A".repeat(120)
+        val presets =
+            listOf(
+                ScenePresetEntity(id = 1L, guildId = 123L, name = "Old Tavern", tracks = "a"),
+                ScenePresetEntity(id = 2L, guildId = 123L, name = "Dark Tavern Basement", tracks = "b"),
+                ScenePresetEntity(id = 3L, guildId = 123L, name = "tavern Brawl", tracks = "c"),
+                ScenePresetEntity(id = 4L, guildId = 123L, name = longName, tracks = "d"),
+                ScenePresetEntity(id = 5L, guildId = 123L, name = "Forest Rain", tracks = "e"),
+            ) +
+                (1..30).map { i ->
+                    ScenePresetEntity(id = 100L + i, guildId = 123L, name = "Tavern Room $i", tracks = "x")
+                }
+        runBlocking {
+            `when`(presetService.listForGuild(123L)).thenReturn(presets)
+        }
+
+        val (event, captor) = mockAutoCompleteEvent("scene", "args", "tav")
+        cmd.onAutoComplete(event)
+        verify(event).replyChoices(captor.capture())
+
+        assertEquals(25, captor.value.size)
+        // Prefix matches ("tavern Brawl", longName, "Tavern Room 1"...) come ahead of substring ("Old Tavern", "Dark Tavern Basement")
+        assertEquals("tavern Brawl", captor.value[0].name)
+        assertEquals(100, captor.value[1].name.length)
+        assertEquals(longName.take(100), captor.value[1].asString)
+        assertTrue(captor.value.none { it.name == "Forest Rain" })
+        assertTrue(captor.value.none { it.name == "Old Tavern" })
+
+        val (otherOptEvent, otherOptCaptor) = mockAutoCompleteEvent("scene", "other", "tav")
+        cmd.onAutoComplete(otherOptEvent)
+        verify(otherOptEvent).replyChoices(otherOptCaptor.capture())
+        assertTrue(otherOptCaptor.value.isEmpty())
+
+        val (noGuildEvent, noGuildCaptor) = mockAutoCompleteEvent("scene", "args", "tav")
+        `when`(noGuildEvent.guild).thenReturn(null)
+        cmd.onAutoComplete(noGuildEvent)
+        verify(noGuildEvent).replyChoices(noGuildCaptor.capture())
+        assertTrue(noGuildCaptor.value.isEmpty())
     }
 
     private fun mockTrack(

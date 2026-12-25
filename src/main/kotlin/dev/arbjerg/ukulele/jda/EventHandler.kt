@@ -1,6 +1,7 @@
 package dev.arbjerg.ukulele.jda
 
 import dev.arbjerg.ukulele.audio.PlayerRegistry
+import dev.arbjerg.ukulele.config.BotProps
 import dev.arbjerg.ukulele.data.GuildPropertiesService
 import dev.arbjerg.ukulele.data.PlayerStateService
 import io.micrometer.core.instrument.Counter
@@ -25,7 +26,12 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @Service
 class EventHandler(
@@ -34,12 +40,23 @@ class EventHandler(
     @Autowired(required = false) meterRegistry: MeterRegistry? = null,
     @Autowired(required = false) private val playerStateService: PlayerStateService? = null,
     @Autowired(required = false) private val guildPropertiesService: GuildPropertiesService? = null,
+    @Autowired(required = false) private val botProps: BotProps? = null,
 ) : ListenerAdapter(),
     DisposableBean {
+    private data class PendingEmptyDisconnect(
+        val future: ScheduledFuture<*>,
+        val autoPaused: Boolean,
+    )
+
     private val log: Logger = LoggerFactory.getLogger(EventHandler::class.java)
     private val commandsRegistered = AtomicBoolean(false)
     private val restoredGuilds = ConcurrentHashMap.newKeySet<Long>()
     private val restoreScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val pendingEmptyDisconnects = ConcurrentHashMap<Long, PendingEmptyDisconnect>()
+    internal var disconnectScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "ukulele-empty-vc-disconnect").apply { isDaemon = true }
+        }
     private val voiceDisconnectedCounter: Counter? = meterRegistry?.counter("ukulele.voice.disconnected")
     private val voiceBounceResumedCounter: Counter? = meterRegistry?.counter("ukulele.voice.bounce.resumed")
 
@@ -82,13 +99,21 @@ class EventHandler(
 
     override fun onGuildLeave(event: GuildLeaveEvent) {
         log.info("Left guild {}, cleaning up player resources", event.guild.name)
+        cancelPendingEmptyDisconnect(event.guild.idLong)
         playerRegistry.remove(event.guild.idLong)
+    }
+
+    private fun cancelPendingEmptyDisconnect(guildId: Long): PendingEmptyDisconnect? {
+        val pending = pendingEmptyDisconnects.remove(guildId) ?: return null
+        pending.future.cancel(false)
+        return pending
     }
 
     override fun onGuildVoiceUpdate(event: GuildVoiceUpdateEvent) {
         val self = event.guild.selfMember
 
         if (event.member == self) {
+            cancelPendingEmptyDisconnect(event.guild.idLong)
             val joined = event.channelJoined
             if (joined == null) {
                 log.info("Bot was disconnected from voice channel in guild {}", event.guild.name)
@@ -118,15 +143,85 @@ class EventHandler(
             return
         }
 
-        // If a voice channel the bot is connected to became empty of human listeners
-        val connectedChannel = event.guild.audioManager.connectedChannel
-        if (connectedChannel != null) {
-            val hasHumans = connectedChannel.members.any { !it.user.isBot }
-            if (!hasHumans) {
-                log.info("Voice channel {} became empty in guild {}, pausing and disconnecting", connectedChannel.name, event.guild.name)
-                voiceDisconnectedCounter?.increment()
-                playerRegistry.getExisting(event.guild.idLong)?.pause()
-                event.guild.audioManager.closeAudioConnection()
+        val connectedChannel = event.guild.audioManager.connectedChannel ?: return
+        val touchedConnected =
+            event.channelLeft?.idLong == connectedChannel.idLong ||
+                event.channelJoined?.idLong == connectedChannel.idLong
+        if (!touchedConnected) return
+
+        val guild = event.guild
+        val guildId = guild.idLong
+        val hasHumans = connectedChannel.members.any { !it.user.isBot }
+        if (hasHumans) {
+            val pending = cancelPendingEmptyDisconnect(guildId)
+            if (pending != null && pending.autoPaused) {
+                val player = playerRegistry.getExisting(guildId)
+                if (player != null && player.isPaused && player.currentTrack != null) {
+                    log.info(
+                        "Human listener rejoined voice channel {} in guild {} within grace period, resuming playback",
+                        connectedChannel.name,
+                        guild.name,
+                    )
+                    player.resume()
+                }
+            }
+            return
+        }
+
+        if (pendingEmptyDisconnects.containsKey(guildId)) return
+
+        val player = playerRegistry.getExisting(guildId)
+        val wasPlaying = player != null && !player.isPaused && player.currentTrack != null
+        player?.pause()
+
+        val delayMs = botProps?.emptyChannelDisconnectDelayMs ?: DEFAULT_EMPTY_CHANNEL_DISCONNECT_DELAY_MS
+        if (delayMs <= 0L) {
+            log.info("Voice channel {} became empty in guild {}, pausing and disconnecting", connectedChannel.name, guild.name)
+            voiceDisconnectedCounter?.increment()
+            guild.audioManager.closeAudioConnection()
+            return
+        }
+
+        log.info(
+            "Voice channel {} became empty in guild {}, pausing and scheduling disconnect in {}ms",
+            connectedChannel.name,
+            guild.name,
+            delayMs,
+        )
+        val channelName = connectedChannel.name
+        val guildName = guild.name
+        val taskCompleted = AtomicBoolean(false)
+        val entryHolder = AtomicReference<PendingEmptyDisconnect?>()
+        val scheduled =
+            disconnectScheduler.schedule(
+                {
+                    taskCompleted.set(true)
+                    val expected = entryHolder.get()
+                    if (expected != null) {
+                        pendingEmptyDisconnects.remove(guildId, expected)
+                    } else {
+                        pendingEmptyDisconnects.remove(guildId)
+                    }
+                    val currentChannel = guild.audioManager.connectedChannel
+                    if (currentChannel != null && currentChannel.members.none { !it.user.isBot }) {
+                        log.info(
+                            "Voice channel {} remained empty in guild {} after {}ms grace period, disconnecting",
+                            channelName,
+                            guildName,
+                            delayMs,
+                        )
+                        voiceDisconnectedCounter?.increment()
+                        guild.audioManager.closeAudioConnection()
+                    }
+                },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        if (!taskCompleted.get()) {
+            val entry = PendingEmptyDisconnect(scheduled, autoPaused = wasPlaying)
+            entryHolder.set(entry)
+            if (pendingEmptyDisconnects.putIfAbsent(guildId, entry) != null) {
+                scheduled.cancel(false)
             }
         }
     }
@@ -159,6 +254,13 @@ class EventHandler(
     }
 
     override fun destroy() {
+        pendingEmptyDisconnects.values.forEach { it.future.cancel(false) }
+        pendingEmptyDisconnects.clear()
+        disconnectScheduler.shutdownNow()
         restoreScope.cancel()
+    }
+
+    companion object {
+        const val DEFAULT_EMPTY_CHANNEL_DISCONNECT_DELAY_MS = 30_000L
     }
 }

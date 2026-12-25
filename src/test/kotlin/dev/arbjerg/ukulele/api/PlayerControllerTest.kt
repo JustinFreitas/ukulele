@@ -468,4 +468,125 @@ class PlayerControllerTest {
                 org.mockito.ArgumentMatchers.eq("boom") ?: "boom",
             )
         }
+
+    @Test
+    fun `playSfx validates blank url, guards empty channel with 409, and stopSfx delegates`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val emptyCh = mock(VoiceChannel::class.java)
+            val bot = mockMember("bot-1", isBot = true)
+            `when`(emptyCh.id).thenReturn("200")
+            `when`(emptyCh.members).thenReturn(listOf(bot))
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(false)
+            `when`(guild.getVoiceChannelById("200")).thenReturn(emptyCh)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            val blankEx =
+                assertThrows(ResponseStatusException::class.java) {
+                    controller.playSfx(guildId, SfxRequest(url = "   "))
+                }
+            assertEquals(HttpStatus.BAD_REQUEST, blankEx.statusCode)
+
+            val conflictEx =
+                assertThrows(ResponseStatusException::class.java) {
+                    controller.playSfx(
+                        guildId,
+                        SfxRequest(
+                            url = "https://example.com/sfx.mp3",
+                            channelId = "200",
+                            allowEmptyChannel = false,
+                        ),
+                    )
+                }
+            assertEquals(HttpStatus.CONFLICT, conflictEx.statusCode)
+
+            controller.stopSfx(guildId)
+            verify(player).stopSfx()
+        }
+
+    @Test
+    fun `resolveAndPlaySfx resolves token, applies label volume fallback, prefers explicit volume, and checks path access`() =
+        runBlocking {
+            val indexService = mock(dev.arbjerg.ukulele.audio.local.LocalPathIndexService::class.java)
+            val restrictedProps = BotProps(allowedLocalPaths = listOf("C:\\Allowed"))
+            val ctrl = PlayerController(playerRegistry, guildPropertiesService, shardManager, apm, restrictedProps, null, indexService)
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val sfxTrack = mock(com.sedmelluq.discord.lavaplayer.track.AudioTrack::class.java)
+            `when`(sfxTrack.info).thenReturn(
+                com.sedmelluq.discord.lavaplayer.track
+                    .AudioTrackInfo("Thunder", "FX", 3_000L, "id", false, "uri"),
+            )
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.isConnected).thenReturn(true)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+            `when`(indexService.resolve("local:sfx1")).thenReturn("https://resolved.example/thunder.mp3")
+
+            org.mockito.Mockito
+                .doAnswer { inv ->
+                    val handler = inv.getArgument<com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler>(2)
+                    handler.trackLoaded(sfxTrack)
+                    null
+                }.`when`(apm)
+                .loadItemOrdered(
+                    org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq("https://resolved.example/thunder.mp3"),
+                    org.mockito.ArgumentMatchers.any(),
+                )
+
+            // Label volume fallback when body.volume is null
+            ctrl.resolveAndPlaySfx(guildId, SfxRequest(url = "[Thunder, v:65] local:sfx1", volume = null))
+            verify(indexService).resolve("local:sfx1")
+            verify(player).playSfx(sfxTrack, 65)
+
+            // Explicit volume overrides label volume
+            ctrl.resolveAndPlaySfx(guildId, SfxRequest(url = "[Thunder, v:65] local:sfx1", volume = 110))
+            verify(player).playSfx(sfxTrack, 110)
+
+            // Denied local path emits PATH_DENIED
+            `when`(indexService.resolve("C:\\Forbidden\\evil.mp3")).thenReturn("C:\\Forbidden\\evil.mp3")
+            ctrl.resolveAndPlaySfx(guildId, SfxRequest(url = "C:\\Forbidden\\evil.mp3"))
+            verify(player).emitErrorEvent(
+                org.mockito.ArgumentMatchers.eq("PATH_DENIED") ?: "PATH_DENIED",
+                org.mockito.ArgumentMatchers.eq("C:\\Forbidden\\evil.mp3") ?: "C:\\Forbidden\\evil.mp3",
+                org.mockito.ArgumentMatchers.contains("allowedLocalPaths") ?: "allowedLocalPaths",
+            )
+        }
+
+    @Test
+    fun `getPlayer exposes activeSfx when playing`() =
+        runBlocking {
+            val guild = mock(Guild::class.java)
+            val audioManager = mock(AudioManager::class.java)
+            val player = mock(Player::class.java)
+            val sfxTrack = mock(com.sedmelluq.discord.lavaplayer.track.AudioTrack::class.java)
+            `when`(sfxTrack.info).thenReturn(
+                com.sedmelluq.discord.lavaplayer.track
+                    .AudioTrackInfo("Gong", "FX", 4_000L, "gong", false, "https://example.com/gong.mp3"),
+            )
+            `when`(sfxTrack.duration).thenReturn(4_000L)
+            `when`(sfxTrack.position).thenReturn(500L)
+
+            `when`(shardManager.getGuildById(guildId)).thenReturn(guild)
+            `when`(guild.audioManager).thenReturn(audioManager)
+            `when`(audioManager.connectedChannel).thenReturn(null)
+            `when`(player.upcomingTracks).thenReturn(emptyList())
+            `when`(player.activeSfxTrack).thenReturn(sfxTrack)
+            val props = guildPropertiesService.getAwait(guildId)
+            `when`(playerRegistry.get(guild, props)).thenReturn(player)
+
+            val status = controller.getPlayer(guildId)
+            assertEquals("Gong", status.activeSfx?.title)
+            assertEquals(500L, status.activeSfx?.position)
+        }
 }

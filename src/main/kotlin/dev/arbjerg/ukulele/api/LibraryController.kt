@@ -38,6 +38,19 @@ class LibraryController(
             )
     }
 
+    @GetMapping("/library/browse")
+    fun browseLibrary(
+        @RequestParam(name = "parent", required = false, defaultValue = "") parent: String,
+    ): LibraryBrowseResponseDto =
+        localPathIndexService?.browse(parent)
+            ?: LibraryBrowseResponseDto(
+                parentToken = "",
+                parentName = "Library",
+                breadcrumbs = listOf(LibraryBreadcrumbDto("", "Library")),
+                items = emptyList(),
+                indexedCount = 0,
+            )
+
     @GetMapping("/search")
     suspend fun searchRemote(
         @RequestParam(name = "q", required = false, defaultValue = "") query: String,

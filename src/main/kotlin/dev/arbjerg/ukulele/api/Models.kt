@@ -56,6 +56,7 @@ data class PlayerStatusDto(
     val isDucked: Boolean = false,
     val lastError: PlayerEventDto? = null,
     val activePresetId: Long? = null,
+    val activeSfx: TrackDto? = null,
 )
 
 data class TrackDto(
@@ -99,6 +100,13 @@ data class PlayRequest(
     val fadeIn: Boolean? = null,
     val allowEmptyChannel: Boolean = true,
     val playNext: Boolean = false,
+)
+
+data class SfxRequest(
+    val url: String,
+    val volume: Int? = null,
+    val channelId: String? = null,
+    val allowEmptyChannel: Boolean = true,
 )
 
 data class ResumeRequest(
@@ -217,6 +225,19 @@ data class LibrarySearchResponseDto(
     val offset: Int,
     val limit: Int,
     val hasMore: Boolean,
+    val indexedCount: Int,
+)
+
+data class LibraryBreadcrumbDto(
+    val token: String,
+    val name: String,
+)
+
+data class LibraryBrowseResponseDto(
+    val parentToken: String,
+    val parentName: String,
+    val breadcrumbs: List<LibraryBreadcrumbDto>,
+    val items: List<LibraryItemDto>,
     val indexedCount: Int,
 )
 

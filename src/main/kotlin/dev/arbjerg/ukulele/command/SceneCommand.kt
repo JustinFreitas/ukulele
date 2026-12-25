@@ -6,9 +6,11 @@ import dev.arbjerg.ukulele.features.HelpContext
 import dev.arbjerg.ukulele.jda.Command
 import dev.arbjerg.ukulele.jda.CommandContext
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import net.dv8tion.jda.api.Permission
 import net.dv8tion.jda.api.events.interaction.command.CommandAutoCompleteInteractionEvent
 import org.springframework.stereotype.Component
+import java.util.Locale
 import net.dv8tion.jda.api.interactions.commands.Command as JdaCommand
 
 @Component
@@ -27,15 +29,33 @@ class SceneCommand(
         val query =
             event.focusedOption.value
                 .trim()
-                .lowercase()
+                .lowercase(Locale.ROOT)
         val choices =
             try {
-                runBlocking { presetService.listForGuild(guild.idLong) }
-                    .asSequence()
-                    .filter { query.isEmpty() || it.name.lowercase().contains(query) }
-                    .take(25)
-                    .map { JdaCommand.Choice(it.name.take(100), it.name.take(100)) }
-                    .toList()
+                val presets =
+                    runBlocking {
+                        withTimeoutOrNull(AUTOCOMPLETE_TIMEOUT_MS) {
+                            presetService.listForGuild(guild.idLong)
+                        }
+                    }.orEmpty()
+                val matched =
+                    if (query.isEmpty()) {
+                        presets
+                    } else {
+                        val prefix = presets.filter { it.name.lowercase(Locale.ROOT).startsWith(query) }
+                        val substring =
+                            presets.filter {
+                                val lower = it.name.lowercase(Locale.ROOT)
+                                !lower.startsWith(query) && lower.contains(query)
+                            }
+                        prefix + substring
+                    }
+                matched
+                    .take(MAX_CHOICES)
+                    .map {
+                        val truncated = it.name.take(MAX_CHOICE_CHARS)
+                        JdaCommand.Choice(truncated, truncated)
+                    }
             } catch (_: Exception) {
                 emptyList()
             }
@@ -102,5 +122,11 @@ class SceneCommand(
     override fun HelpContext.provideHelp() {
         addUsage("[name]")
         addDescription("Lists saved scene presets or activates a preset by name with a fade transition.")
+    }
+
+    companion object {
+        const val AUTOCOMPLETE_TIMEOUT_MS = 1_500L
+        const val MAX_CHOICES = 25
+        const val MAX_CHOICE_CHARS = 100
     }
 }

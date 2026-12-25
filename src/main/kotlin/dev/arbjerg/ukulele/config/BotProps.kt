@@ -48,4 +48,5 @@ class BotProps(
     var allowedLocalPaths: List<String> = emptyList(),
     var statePersistenceTtlHours: Long = 24L,
     var canaryScheduleEnabled: Boolean = true,
+    var emptyChannelDisconnectDelayMs: Long = 30_000L,
 )

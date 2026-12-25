@@ -85,7 +85,8 @@ Returns the current `PlayerStatusDto`:
   "canGoPrevious": true,
   "isDucked": false,
   "lastError": null,
-  "activePresetId": 1
+  "activePresetId": 1,
+  "activeSfx": null
 }
 ```
 - `lastError` is populated for `30s` (`LAST_ERROR_TTL_MS`) after an error event as a polling fallback, and cleared on `stop()`.
@@ -113,6 +114,24 @@ Resolves tracks asynchronously and returns **`202 Accepted`**. Supports `|`-sepa
 }
 ```
 Returns `409 Conflict` if disconnected, `allowEmptyChannel` is `false`, and the target channel has no human listeners.
+
+#### `POST /api/player/{guildId}/sfx`
+Resolves a single one-shot SFX stinger asynchronously and returns **`202 Accepted`**. Plays on a dedicated second Opus stream mixed on demand with primary playback (works even when primary is idle or paused; 0% extra CPU when only one stream is active). Supports URLs, local paths, `local:<hash>` tokens, and `[v:XX]` label volume fallback when `volume` is omitted. Also available in Discord via `/sfx <url_or_path>`.
+
+**Body:**
+```json
+{
+  "url": "local:a1b2c3d4e5f6",
+  "volume": 80,
+  "channelId": "owner",
+  "allowEmptyChannel": true
+}
+```
+- `volume` (optional): `1–150`% (falls back to `[v:XX]` label volume, then current guild volume).
+- Returns `400 Bad Request` if `url` is blank, and `409 Conflict` if disconnected, `allowEmptyChannel` is `false`, and the target channel has no human listeners.
+
+#### `POST /api/player/{guildId}/sfx/stop`
+Stops any currently playing SFX stinger (`200 OK`) without interrupting primary playback.
 
 #### `POST /api/player/{guildId}/pause`
 Pauses playback.
@@ -187,6 +206,23 @@ Searches indexed files, folders, and `.m3u`/`.m3u8` playlists under `config.allo
   "offset": 0,
   "limit": 50,
   "hasMore": false,
+  "indexedCount": 142
+}
+```
+
+#### `GET /api/library/browse?parent=`
+Returns immediate children (directories first, then files, naturally sorted) of the given folder token (`parent` defaults to `""` for root) along with `breadcrumbs` from `Library` (`""`) down to `parent`. Uses the in-memory indexed cache with no disk traversal.
+```json
+{
+  "parentToken": "local:d1e2f3a4b5c6",
+  "parentName": "Ambience",
+  "breadcrumbs": [
+    { "token": "", "name": "Library" },
+    { "token": "local:d1e2f3a4b5c6", "name": "Ambience" }
+  ],
+  "items": [
+    { "token": "local:a1b2c3d4e5f6", "name": "Tavern.mp3", "relativePath": "Ambience/Tavern.mp3", "isDirectory": false }
+  ],
   "indexedCount": 142
 }
 ```

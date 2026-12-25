@@ -26,5 +26,6 @@ class WebConfig(
             .addMapping("/api/**")
             .allowedOrigins(*origins)
             .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
+            .allowedHeaders("*")
     }
 }

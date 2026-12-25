@@ -1,6 +1,9 @@
 package dev.arbjerg.ukulele.audio
 
 import com.sedmelluq.discord.lavaplayer.format.OpusAudioDataFormat
+import com.sedmelluq.discord.lavaplayer.natives.opus.OpusDecoder
+import com.sedmelluq.discord.lavaplayer.natives.opus.OpusEncoder
+import com.sedmelluq.discord.lavaplayer.player.AudioConfiguration
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayer
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import com.sedmelluq.discord.lavaplayer.player.event.AudioEventAdapter
@@ -28,6 +31,8 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 import java.nio.Buffer
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.ShortBuffer
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -147,6 +152,80 @@ class Player(
         }
     private val buffer = ByteBuffer.allocate(4096)
     private val frame: MutableAudioFrame = MutableAudioFrame().apply { setBuffer(buffer) }
+    private val sfxBuffer = ByteBuffer.allocate(4096)
+    private val sfxFrame: MutableAudioFrame = MutableAudioFrame().apply { setBuffer(sfxBuffer) }
+    private var activeOutputBuffer: ByteBuffer = buffer
+    private val sfxLock = Any()
+
+    @Volatile
+    internal var sfxPlayerRef: AudioPlayer? = null
+
+    @Volatile
+    internal var opusFrameMixer: OpusFrameMixer = NativeOpusFrameMixer()
+
+    private val sfxListener =
+        object : AudioEventAdapter() {
+            override fun onTrackStart(
+                player: AudioPlayer,
+                track: AudioTrack,
+            ) {
+                publishState()
+            }
+
+            override fun onTrackEnd(
+                player: AudioPlayer,
+                track: AudioTrack,
+                endReason: AudioTrackEndReason,
+            ) {
+                publishState()
+            }
+
+            override fun onTrackException(
+                player: AudioPlayer,
+                track: AudioTrack,
+                exception: FriendlyException,
+            ) {
+                val title = TextUtils.truncate(track.info?.title ?: track.identifier, 100)
+                val detail = TextUtils.truncate(exception.message ?: "Unknown error", 200)
+                log.error("SFX exception for {}", title, exception)
+                emitErrorEvent(code = "SFX_EXCEPTION", source = title, message = detail)
+            }
+        }
+
+    private fun getOrCreateSfxPlayer(): AudioPlayer {
+        sfxPlayerRef?.let { return it }
+        synchronized(sfxLock) {
+            sfxPlayerRef?.let { return it }
+            return beans.apm
+                .createPlayer()
+                .apply {
+                    addListener(sfxListener)
+                    setFrameBufferDuration(SFX_FRAME_BUFFER_MS)
+                }.also { created ->
+                    sfxPlayerRef = created
+                }
+        }
+    }
+
+    val activeSfxTrack: AudioTrack?
+        get() = sfxPlayerRef?.playingTrack
+
+    fun playSfx(
+        track: AudioTrack,
+        volumePercent: Int? = null,
+    ) {
+        val sfxPlayer = getOrCreateSfxPlayer()
+        val effectivePercent = (volumePercent ?: (this.volume / 10)).coerceIn(1, 150)
+        sfxPlayer.volume = scaleVolume(effectivePercent * 10)
+        sfxPlayer.isPaused = false
+        sfxPlayer.playTrack(track)
+        publishState()
+    }
+
+    fun stopSfx() {
+        sfxPlayerRef?.stopTrack()
+        publishState()
+    }
 
     @Volatile
     private var trackVolumeOverride: Int? = null
@@ -217,6 +296,7 @@ class Player(
     fun activeTracksForCacheSnapshot(): List<AudioTrack> =
         buildList {
             player.playingTrack?.let { add(it) }
+            sfxPlayerRef?.playingTrack?.let { add(it) }
             addAll(queue.tracks)
         }
 
@@ -259,6 +339,7 @@ class Player(
     private fun publishState() {
         if (suppressPublish.get()) return
         val current = currentTrack
+        val activeSfx = sfxPlayerRef?.playingTrack
         val cache = beans.localFileCache
         val connectedChannelId =
             beans.shardManager
@@ -295,6 +376,11 @@ class Player(
                 isDucked = isDucked,
                 lastError = activeLastError,
                 activePresetId = activePresetId,
+                activeSfx =
+                    activeSfx?.toDto(
+                        positionOverride = activeSfx.position,
+                        cacheState = cache?.trackCacheState(activeSfx),
+                    ),
             )
         beans.publisher.publishUpdate(guildId.toString(), dto)
         onStateChanged?.invoke(guildId)
@@ -463,8 +549,6 @@ class Player(
 
     @Volatile
     var isFadeInArmed: Boolean = false
-
-    private var queueLabelVolume: Pattern = Pattern.compile("^\\s*\\[[^\\]]*[vV]:(\\d{1,3})[^\\]]*\\]")
 
     private val fadeDurationMs: Long
         get() = beans.botProps.trackFadeDurationMs.takeIf { it > 0L } ?: 1500L
@@ -854,6 +938,7 @@ class Player(
         activePresetId = null
         queue.clear()
         player.stopTrack()
+        sfxPlayerRef?.stopTrack()
         beans.localFileCache?.reconcileAndPrefetch()
         publishState()
     }
@@ -1063,16 +1148,7 @@ class Player(
         return parseQueueLabelVolumeFromText(track.info.title)
     }
 
-    private fun parseQueueLabelVolumeFromText(text: String): Int? {
-        val matcher: Matcher = queueLabelVolume.matcher(text)
-        if (!matcher.find() || matcher.group(1) == null) return null
-
-        return matcher
-            .group(1)
-            .toInt()
-            .coerceAtLeast(1)
-            .coerceAtMost(150)
-    }
+    private fun parseQueueLabelVolumeFromText(text: String): Int? = parseLabelVolumePercent(text)
 
     /**
      * The label volume is a percentage on the same scale as the volume command, so it goes through [scaleVolume] like
@@ -1199,6 +1275,9 @@ class Player(
         }
         queue.clear()
         player.destroy()
+        sfxPlayerRef?.destroy()
+        sfxPlayerRef = null
+        opusFrameMixer.close()
         beans.localFileCache?.reconcileAndPrefetch()
         beans.shardManager
             .getGuildById(guildId)
@@ -1206,20 +1285,202 @@ class Player(
             ?.closeAudioConnection()
     }
 
-    override fun canProvide(): Boolean = player.provide(frame)
+    override fun canProvide(): Boolean {
+        val hasPrimary = player.provide(frame)
+        val sfx = sfxPlayerRef
+        val hasSfx = sfx != null && sfx.provide(sfxFrame)
+        return when {
+            hasPrimary && hasSfx -> {
+                val primaryLen = buffer.position()
+                if (frame.format is OpusAudioDataFormat && sfxFrame.format is OpusAudioDataFormat) {
+                    (buffer as Buffer).flip()
+                    (sfxBuffer as Buffer).flip()
+                    try {
+                        opusFrameMixer.mixInto(buffer, sfxBuffer)
+                    } catch (e: Exception) {
+                        log.warn("Failed to mix SFX Opus frame into primary frame; falling back to primary", e)
+                        (buffer as Buffer).limit(buffer.capacity())
+                        (buffer as Buffer).position(primaryLen)
+                    }
+                }
+                activeOutputBuffer = buffer
+                true
+            }
+
+            hasPrimary -> {
+                activeOutputBuffer = buffer
+                true
+            }
+
+            hasSfx -> {
+                activeOutputBuffer = sfxBuffer
+                true
+            }
+
+            else -> {
+                false
+            }
+        }
+    }
 
     override fun provide20MsAudio(): ByteBuffer {
         // flip to make it a read buffer
-        (buffer as Buffer).flip()
-        return buffer
+        (activeOutputBuffer as Buffer).flip()
+        return activeOutputBuffer
     }
 
-    override fun isOpus(): Boolean = frame.format is OpusAudioDataFormat
+    override fun isOpus(): Boolean =
+        if (activeOutputBuffer === sfxBuffer) {
+            sfxFrame.format is OpusAudioDataFormat
+        } else {
+            frame.format is OpusAudioDataFormat
+        }
 
     companion object {
         const val VOICE_BOUNCE_WINDOW_MS = 15_000L
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
         const val MAX_HISTORY_SIZE = 30
         const val LAST_ERROR_TTL_MS = 30_000L
+        const val SFX_FRAME_BUFFER_MS = 60
+
+        private val QUEUE_LABEL_VOLUME_PATTERN: Pattern = Pattern.compile("^\\s*\\[[^\\]]*[vV]:(\\d{1,3})[^\\]]*\\]")
+
+        fun parseLabelVolumePercent(text: String): Int? {
+            val matcher: Matcher = QUEUE_LABEL_VOLUME_PATTERN.matcher(text)
+            if (!matcher.find() || matcher.group(1) == null) return null
+
+            return matcher
+                .group(1)
+                .toInt()
+                .coerceAtLeast(1)
+                .coerceAtMost(150)
+        }
+    }
+}
+
+internal interface OpusFrameMixer {
+    fun mixInto(
+        primaryHeap: ByteBuffer,
+        sfxHeap: ByteBuffer,
+    )
+
+    fun close()
+}
+
+internal class NativeOpusFrameMixer : OpusFrameMixer {
+    private var closed = false
+    private var primaryDecoder: OpusDecoder? = null
+    private var sfxDecoder: OpusDecoder? = null
+    private var encoder: OpusEncoder? = null
+    private var directIn1: ByteBuffer? = null
+    private var directIn2: ByteBuffer? = null
+    private var directOut: ByteBuffer? = null
+    private var pcm1: ShortBuffer? = null
+    private var pcm2: ShortBuffer? = null
+
+    private fun ensureInitialized() {
+        if (encoder != null) return
+        directIn1 = ByteBuffer.allocateDirect(BUFFER_BYTES)
+        directIn2 = ByteBuffer.allocateDirect(BUFFER_BYTES)
+        directOut = ByteBuffer.allocateDirect(BUFFER_BYTES)
+        pcm1 = ByteBuffer.allocateDirect(PCM_BYTES).order(ByteOrder.nativeOrder()).asShortBuffer()
+        pcm2 = ByteBuffer.allocateDirect(PCM_BYTES).order(ByteOrder.nativeOrder()).asShortBuffer()
+        primaryDecoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
+        sfxDecoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
+        encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, AudioConfiguration.OPUS_QUALITY_MAX)
+    }
+
+    @Synchronized
+    override fun mixInto(
+        primaryHeap: ByteBuffer,
+        sfxHeap: ByteBuffer,
+    ) {
+        if (closed) {
+            restoreUnflipped(primaryHeap)
+            return
+        }
+        ensureInitialized()
+        val in1 = requireNotNull(directIn1)
+        val in2 = requireNotNull(directIn2)
+        val out = requireNotNull(directOut)
+        val s1Buf = requireNotNull(pcm1)
+        val s2Buf = requireNotNull(pcm2)
+        val dec1 = requireNotNull(primaryDecoder)
+        val dec2 = requireNotNull(sfxDecoder)
+        val enc = requireNotNull(encoder)
+
+        val primaryOriginalLimit = primaryHeap.limit()
+        (in1 as Buffer).clear()
+        in1.put(primaryHeap)
+        (in1 as Buffer).flip()
+
+        (in2 as Buffer).clear()
+        in2.put(sfxHeap)
+        (in2 as Buffer).flip()
+
+        val samples1 = dec1.decode(in1, s1Buf)
+        val samples2 = dec2.decode(in2, s2Buf)
+        val frameSize = maxOf(samples1, samples2).coerceAtMost(FRAME_SAMPLES)
+        if (frameSize <= 0) {
+            (primaryHeap as Buffer).limit(primaryHeap.capacity())
+            (primaryHeap as Buffer).position(primaryOriginalLimit)
+            return
+        }
+
+        val totalShorts = frameSize * CHANNELS
+        val len1 = samples1 * CHANNELS
+        val len2 = samples2 * CHANNELS
+        (s1Buf as Buffer).limit(totalShorts)
+        for (i in 0 until totalShorts) {
+            val a = if (i < len1) s1Buf.get(i).toInt() else 0
+            val b = if (i < len2) s2Buf.get(i).toInt() else 0
+            s1Buf.put(i, (a + b).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
+        }
+        (s1Buf as Buffer).position(0)
+        (s1Buf as Buffer).limit(totalShorts)
+
+        enc.encode(s1Buf, frameSize, out)
+        (primaryHeap as Buffer).clear()
+        primaryHeap.put(out)
+    }
+
+    private fun restoreUnflipped(primaryHeap: ByteBuffer) {
+        val len = primaryHeap.limit()
+        (primaryHeap as Buffer).limit(primaryHeap.capacity())
+        (primaryHeap as Buffer).position(len)
+    }
+
+    @Synchronized
+    override fun close() {
+        if (closed) return
+        closed = true
+        try {
+            primaryDecoder?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            sfxDecoder?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            encoder?.close()
+        } catch (_: Exception) {
+        }
+        primaryDecoder = null
+        sfxDecoder = null
+        encoder = null
+        directIn1 = null
+        directIn2 = null
+        directOut = null
+        pcm1 = null
+        pcm2 = null
+    }
+
+    companion object {
+        const val SAMPLE_RATE = 48_000
+        const val CHANNELS = 2
+        const val FRAME_SAMPLES = 960
+        const val BUFFER_BYTES = 4096
+        const val PCM_BYTES = FRAME_SAMPLES * CHANNELS * 2
     }
 }
