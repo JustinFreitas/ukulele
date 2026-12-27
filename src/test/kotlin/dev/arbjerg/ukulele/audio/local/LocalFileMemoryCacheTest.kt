@@ -5,6 +5,9 @@ import com.sedmelluq.discord.lavaplayer.container.MediaContainerProbe
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
 import dev.arbjerg.ukulele.config.BotProps
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -17,7 +20,11 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class LocalFileMemoryCacheTest {
@@ -282,6 +289,207 @@ class LocalFileMemoryCacheTest {
         assertNull(c.openCachedStreamForProbe(fExpired))
         assertNull(c.openCachedStreamForProbe(fFresh))
         c.openCachedStreamForProbe(fPinned)?.use { } ?: error("Pinned entry must never be evicted by TTL")
+        sm.shutdown()
+    }
+
+    @Test
+    fun `OutOfMemoryError during allocation falls back to disk, evicts unpinned LRU, resets reservation, and keeps prefetch worker alive`(
+        @TempDir tempDir: Path,
+    ) {
+        val props =
+            BotProps().apply {
+                cacheLocalFilesInMemory = true
+                preloadActiveTrackIntoMemory = true
+                activeTrackPreloadTimeoutMs = 30_000L
+                maxCachedFileMb = 5
+                maxTotalCacheMb = 10
+                minFreeOsMemoryMb = 0
+                prefetchConcurrency = 1
+            }
+        val c = LocalFileMemoryCache(props)
+        cache = c
+        val sm = InMemoryLocalAudioSourceManager(c, props)
+
+        val failNextAllocation = AtomicBoolean(false)
+        val oomTriggers = AtomicInteger(0)
+        c.segmentAllocator = { arena, size ->
+            if (failNextAllocation.compareAndSet(true, false)) {
+                oomTriggers.incrementAndGet()
+                throw OutOfMemoryError("Simulated native OOM")
+            }
+            arena.allocate(size, 1L)
+        }
+
+        val fCached1 = tempDir.resolve("cached1.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 1 }) }
+        val fOomActive = tempDir.resolve("oom-active.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 2 }) }
+        val fCached2 = tempDir.resolve("cached2.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 3 }) }
+        val fOomPrefetch = tempDir.resolve("oom-prefetch.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 4 }) }
+        val fAfter = tempDir.resolve("after.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 5 }) }
+
+        val tCached1 = dummyLocalTrack(fCached1, sm, c)
+        val tCached2 = dummyLocalTrack(fCached2, sm, c)
+        val tOomPrefetch = dummyLocalTrack(fOomPrefetch, sm, c)
+        val tAfter = dummyLocalTrack(fAfter, sm, c)
+
+        val activeQueue = AtomicReference<List<AudioTrack>>(listOf(tCached1))
+        c.bindPlayerCallbacks(snapshotProvider = { mapOf(1L to activeQueue.get()) }, stateNotifier = {})
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(tCached1) == "MEMORY" }
+
+        // Demote tCached1 to unpinned LRU
+        activeQueue.set(emptyList())
+        c.reconcileAndPrefetch()
+        assertEquals(1, c.getStats(emptyList()).lruCount)
+
+        // Inject OOM during synchronous active playback preload
+        failNextAllocation.set(true)
+        val startMs = System.currentTimeMillis()
+        val (stream, source) = c.openPlaybackStream(fOomActive)
+        val elapsedMs = System.currentTimeMillis() - startMs
+        stream.use { assertEquals(2, it.read()) }
+
+        assertEquals(PlaybackSource.DISK, source)
+        assertTrue(elapsedMs < 2000L, "OOM must fall back to disk immediately, took ${elapsedMs}ms")
+        assertEquals(1, oomTriggers.get())
+        assertEquals(0, c.getStats(emptyList()).lruCount, "Unpinned LRU entries must be evicted on OOM")
+        assertNull(c.openCachedStreamForProbe(fCached1))
+        assertEquals(0L, c.currentReservedInFlightBytes, "reservedInFlightBytes must reset to 0 after OOM")
+        assertTrue(c.evictions.get() >= 1L)
+
+        // Now populate another unpinned LRU entry and trigger OOM inside the background prefetch worker coroutine
+        activeQueue.set(listOf(tCached2))
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(tCached2) == "MEMORY" }
+        activeQueue.set(emptyList())
+        c.reconcileAndPrefetch()
+        assertEquals(1, c.getStats(emptyList()).lruCount)
+
+        failNextAllocation.set(true)
+        activeQueue.set(listOf(tOomPrefetch))
+        c.reconcileAndPrefetch()
+        awaitCondition {
+            oomTriggers.get() == 2 &&
+                c.currentReservedInFlightBytes == 0L &&
+                c.getStats(emptyList()).lruCount == 0
+        }
+        assertNull(c.openCachedStreamForProbe(fCached2))
+        assertEquals("DISK", c.trackCacheState(tOomPrefetch))
+
+        // Subsequent prefetch must succeed -> proves background prefetch worker coroutine survived OOM
+        activeQueue.set(listOf(tAfter))
+        c.reconcileAndPrefetch()
+        awaitCondition { c.trackCacheState(tAfter) == "MEMORY" }
+        assertEquals(0L, c.currentReservedInFlightBytes)
+        sm.shutdown()
+    }
+
+    @Test
+    fun `live freeOsMemoryProvider below headroom floor skips allocation and falls back to disk until RAM recovers`(
+        @TempDir tempDir: Path,
+    ) {
+        val props =
+            BotProps().apply {
+                cacheLocalFilesInMemory = true
+                preloadActiveTrackIntoMemory = true
+                maxCachedFileMb = 5
+                maxTotalCacheMb = 10
+                minFreeOsMemoryMb = 100
+                prefetchConcurrency = 1
+            }
+        val c = LocalFileMemoryCache(props)
+        cache = c
+        val sm = InMemoryLocalAudioSourceManager(c, props)
+
+        val freeRamBytes = AtomicLong(50L * LocalFileMemoryCache.BYTES_PER_MB)
+        val allocations = AtomicInteger(0)
+        c.freeOsMemoryProvider = { freeRamBytes.get() }
+        c.segmentAllocator = { arena, size ->
+            allocations.incrementAndGet()
+            arena.allocate(size, 1L)
+        }
+
+        val f1 = tempDir.resolve("lowram1.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 7 }) }
+        val f2 = tempDir.resolve("lowram2.bin").toFile().apply { writeBytes(ByteArray(256 * 1024) { 8 }) }
+        val t1 = dummyLocalTrack(f1, sm, c)
+        val t2 = dummyLocalTrack(f2, sm, c)
+
+        val activeQueue = AtomicReference<List<AudioTrack>>(emptyList())
+        c.bindPlayerCallbacks(snapshotProvider = { mapOf(1L to activeQueue.get()) }, stateNotifier = {})
+
+        // Active playback preload skips allocation and returns DISK when free RAM < floor + file size
+        val (diskStream, diskSource) = c.openPlaybackStream(f1)
+        diskStream.use { assertEquals(7, it.read()) }
+        assertEquals(PlaybackSource.DISK, diskSource)
+        assertEquals(0, allocations.get(), "Must not allocate when free OS RAM is below headroom floor")
+        assertEquals(0L, c.currentReservedInFlightBytes)
+
+        // Prefetch worker also skips allocation under low RAM and completes awaitPrefetchDrain() promptly
+        val enteredHeadroomCheck = CountDownLatch(1)
+        val allowHeadroomReturn = CountDownLatch(1)
+        val notifiedAfterSkip = CountDownLatch(1)
+        c.bindPlayerCallbacks(
+            snapshotProvider = { mapOf(1L to activeQueue.get()) },
+            stateNotifier = { notifiedAfterSkip.countDown() },
+        )
+        c.freeOsMemoryProvider = {
+            enteredHeadroomCheck.countDown()
+            allowHeadroomReturn.await(2L, TimeUnit.SECONDS)
+            freeRamBytes.get()
+        }
+        activeQueue.set(listOf(t1, t2))
+        c.reconcileAndPrefetch()
+        assertTrue(enteredHeadroomCheck.await(2L, TimeUnit.SECONDS))
+
+        val drained =
+            runBlocking {
+                val drainJob = async(Dispatchers.Default) { c.awaitPrefetchDrain(timeoutMs = 2_000L) }
+                Thread.sleep(50L)
+                allowHeadroomReturn.countDown()
+                drainJob.await()
+            }
+        assertTrue(drained, "awaitPrefetchDrain() must complete promptly when prefetch skips on low OS RAM")
+        assertTrue(notifiedAfterSkip.await(2L, TimeUnit.SECONDS), "Guild state notification must fire after low-RAM prefetch skip")
+        assertEquals(0, allocations.get())
+        assertEquals("DISK", c.trackCacheState(t1))
+        assertEquals("DISK", c.trackCacheState(t2))
+        assertEquals(0L, c.currentReservedInFlightBytes)
+        c.freeOsMemoryProvider = { freeRamBytes.get() }
+
+        // Once free RAM recovers above floor + file size, caching resumes cleanly
+        freeRamBytes.set(200L * LocalFileMemoryCache.BYTES_PER_MB)
+        val (memStream, memSource) = c.openPlaybackStream(f1)
+        memStream.use { assertEquals(7, it.read()) }
+        assertEquals(PlaybackSource.MEMORY, memSource)
+        assertEquals(1, allocations.get())
+
+        // Demote f1 to unpinned LRU, drop RAM below floor, and verify LRU is evicted before re-checking headroom
+        activeQueue.set(emptyList())
+        c.reconcileAndPrefetch()
+        assertEquals(1, c.getStats(emptyList()).lruCount)
+        val calls = AtomicInteger(0)
+        c.freeOsMemoryProvider = {
+            // First check sees low RAM -> triggers LRU eviction; second check sees recovered RAM -> allows caching
+            if (calls.incrementAndGet() == 1) 50L * LocalFileMemoryCache.BYTES_PER_MB else 200L * LocalFileMemoryCache.BYTES_PER_MB
+        }
+        val (recoveredStream, recoveredSource) = c.openPlaybackStream(f2)
+        recoveredStream.use { assertEquals(8, it.read()) }
+        assertEquals(PlaybackSource.MEMORY, recoveredSource)
+        assertEquals(2, calls.get())
+        assertEquals(0, c.getStats(emptyList()).lruCount)
+        assertNull(c.openCachedStreamForProbe(f1))
+        assertEquals(2, allocations.get())
+
+        // Setting minFreeOsMemoryMb = 0 disables the live free-RAM check
+        props.minFreeOsMemoryMb = 0
+        c.freeOsMemoryProvider = { 0L }
+        val f3 = tempDir.resolve("disabled-check.bin").toFile().apply { writeBytes(ByteArray(128 * 1024) { 9 }) }
+        val (disabledStream, disabledSource) = c.openPlaybackStream(f3)
+        disabledStream.use { assertEquals(9, it.read()) }
+        assertEquals(PlaybackSource.MEMORY, disabledSource)
+        assertEquals(3, allocations.get())
+
+        activeQueue.set(listOf(t2))
+        c.reconcileAndPrefetch()
         sm.shutdown()
     }
 }

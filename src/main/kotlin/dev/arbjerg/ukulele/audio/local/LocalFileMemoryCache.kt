@@ -23,6 +23,7 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Component
 import java.io.File
 import java.lang.foreign.Arena
+import java.lang.foreign.MemorySegment
 import java.lang.management.ManagementFactory
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -77,7 +78,19 @@ class LocalFileMemoryCache(
     val maxCachedFileBytes: Long =
         botProps.maxCachedFileMb.coerceAtLeast(0).toLong() * BYTES_PER_MB
 
+    val minFreeOsMemoryBytes: Long
+        get() = botProps.minFreeOsMemoryMb.coerceAtLeast(0).toLong() * BYTES_PER_MB
+
     val effectiveMaxTotalBytes: Long = computeEffectiveMaxTotalBytes(maxOsMemoryOverrideBytes)
+
+    @Volatile
+    internal var freeOsMemoryProvider: () -> Long = { readFreeOsMemoryBytes() }
+
+    @Volatile
+    internal var segmentAllocator: (Arena, Long) -> MemorySegment = { arena, size -> arena.allocate(size, 1L) }
+
+    internal val currentReservedInFlightBytes: Long
+        get() = synchronized(cacheLock) { reservedInFlightBytes }
 
     private class CacheEntry(
         val key: String,
@@ -214,6 +227,48 @@ class LocalFileMemoryCache(
         } catch (_: Exception) {
             Long.MAX_VALUE
         }
+
+    private fun readFreeOsMemoryBytes(): Long =
+        try {
+            val osBean = ManagementFactory.getOperatingSystemMXBean()
+            if (osBean is com.sun.management.OperatingSystemMXBean) {
+                val free = osBean.freeMemorySize
+                if (free < 0L) Long.MAX_VALUE else free
+            } else {
+                Long.MAX_VALUE
+            }
+        } catch (_: Exception) {
+            Long.MAX_VALUE
+        }
+
+    private fun hasSufficientOsMemory(
+        size: Long,
+        rawPath: String,
+    ): Boolean {
+        val minFree = minFreeOsMemoryBytes
+        if (minFree <= 0L) return true
+        val requiredFree =
+            if (size > Long.MAX_VALUE - minFree) Long.MAX_VALUE else minFree + size
+        var freeRam = freeOsMemoryProvider()
+        if (freeRam >= requiredFree) return true
+
+        // Low OS headroom: evict unpinned LRU entries outside cacheLock to relieve pressure, then re-check.
+        val evictedCount = evictAllUnpinnedEntries()
+        if (evictedCount > 0) {
+            freeRam = freeOsMemoryProvider()
+            if (freeRam >= requiredFree) return true
+        }
+
+        log.warn(
+            "Skipping cache for {} ({} bytes): free OS RAM ({} MB) is below required headroom ({} MB floor + {} MB file); falling back to disk",
+            rawPath,
+            size,
+            freeRam / BYTES_PER_MB,
+            minFree / BYTES_PER_MB,
+            size / BYTES_PER_MB,
+        )
+        return false
+    }
 
     private fun registerMetrics(registry: MeterRegistry) {
         Gauge
@@ -416,6 +471,42 @@ class LocalFileMemoryCache(
         var existingBlock: SharedMemoryBlock? = null
         var joinedFuture: CompletableFuture<SharedMemoryBlock?>? = null
         val ownFuture = CompletableFuture<SharedMemoryBlock?>()
+        val precheckCanLoad =
+            synchronized(cacheLock) {
+                if (shuttingDown.get()) {
+                    false
+                } else {
+                    val existing = entries[key]
+                    val activeFuture = inFlight[key]
+                    when {
+                        existing != null -> {
+                            existing.lastAccessedNanos = System.nanoTime()
+                            existingBlock = existing.block
+                            false
+                        }
+
+                        activeFuture != null -> {
+                            pinnedKeys.add(key)
+                            joinedFuture = activeFuture
+                            false
+                        }
+
+                        pinnedBytes + reservedInFlightBytes + size > effectiveMaxTotalBytes -> {
+                            false
+                        }
+
+                        else -> {
+                            true
+                        }
+                    }
+                }
+            }
+        existingBlock?.let { return it }
+        joinedFuture?.let { return awaitInFlightBlock(it, timeoutMs) }
+        if (!precheckCanLoad) return null
+
+        if (!hasSufficientOsMemory(size, file.path)) return null
+
         val toRelease = mutableListOf<SharedMemoryBlock>()
         val reservedOwnLoad =
             synchronized(cacheLock) {
@@ -557,6 +648,7 @@ class LocalFileMemoryCache(
             while (!shuttingDown.get()) {
                 coroutineContext.ensureActive()
                 var blockingLoad: CompletableFuture<SharedMemoryBlock?>? = null
+                var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
                 val target =
                     synchronized(cacheLock) {
                         if (inFlight.size >= concurrency) {
@@ -566,10 +658,13 @@ class LocalFileMemoryCache(
                             val next = pendingPrefetchQueue.pollFirst()
                             if (next != null) {
                                 pendingPrefetchKeySet.remove(next.key)
+                            } else if (inFlight.isEmpty()) {
+                                waitersToComplete = completeDrainWaitersLocked()
                             }
                             next
                         }
                     }
+                waitersToComplete.forEach { it.complete(Unit) }
 
                 val waitFuture = blockingLoad
                 if (waitFuture != null) {
@@ -612,6 +707,23 @@ class LocalFileMemoryCache(
         }
 
         val future = CompletableFuture<SharedMemoryBlock?>()
+        val precheckCanReserve =
+            synchronized(cacheLock) {
+                !(
+                    shuttingDown.get() || target.key !in pinnedKeys ||
+                        entries.containsKey(target.key) || inFlight.containsKey(target.key) ||
+                        pinnedBytes + reservedInFlightBytes + size > effectiveMaxTotalBytes
+                )
+            }
+        if (!precheckCanReserve) {
+            return
+        }
+
+        if (!hasSufficientOsMemory(size, target.rawPath)) {
+            scheduleGuildStateNotify(immediate = false)
+            return
+        }
+
         val toRelease = mutableListOf<SharedMemoryBlock>()
         val reserved =
             synchronized(cacheLock) {
@@ -664,10 +776,12 @@ class LocalFileMemoryCache(
     ): SharedMemoryBlock? {
         var committedBlock: SharedMemoryBlock? = null
         var reservationReleased = false
-        val arena = Arena.ofShared()
+        var arena: Arena? = null
         var arenaOwnedByEntry = false
         try {
-            val segment = arena.allocate(size, 1L)
+            val allocatedArena = Arena.ofShared()
+            arena = allocatedArena
+            val segment = segmentAllocator(allocatedArena, size)
             var offset = 0L
             FileChannel.open(path, StandardOpenOption.READ).use { channel ->
                 while (offset < size) {
@@ -706,7 +820,7 @@ class LocalFileMemoryCache(
                 return null
             }
 
-            val block = SharedMemoryBlock(arena, segment, size)
+            val block = SharedMemoryBlock(allocatedArena, segment, size)
             var stored = false
             var drained = false
             val toRelease = mutableListOf<SharedMemoryBlock>()
@@ -763,13 +877,30 @@ class LocalFileMemoryCache(
             Thread.currentThread().interrupt()
             future.complete(null)
             return null
+        } catch (oom: OutOfMemoryError) {
+            log.warn(
+                "Out of native memory while caching {} ({} bytes); evicting unpinned cache and falling back to disk: {}",
+                rawPath,
+                size,
+                oom.message,
+            )
+            evictAllUnpinnedEntries()
+            synchronized(cacheLock) {
+                if (!reservationReleased) {
+                    reservedInFlightBytes = (reservedInFlightBytes - size).coerceAtLeast(0L)
+                    reservationReleased = true
+                }
+                inFlight.remove(key, future)
+            }
+            future.complete(null)
+            return null
         } catch (e: Exception) {
             log.warn("Failed to cache local file {} into memory: {}", rawPath, e.message)
             future.complete(null)
             return null
         } finally {
             if (!arenaOwnedByEntry) {
-                arena.close()
+                arena?.close()
             }
             var wakeWorker = false
             var waitersToComplete: List<CompletableDeferred<Unit>> = emptyList()
@@ -987,6 +1118,14 @@ class LocalFileMemoryCache(
      * Evicts all unpinned LRU entries immediately without interrupting active playing/queued tracks.
      */
     fun clearLru(): CacheStatsDto {
+        evictAllUnpinnedEntries(clearOversized = true, notifyAllGuilds = true)
+        return getStats(null)
+    }
+
+    private fun evictAllUnpinnedEntries(
+        clearOversized: Boolean = false,
+        notifyAllGuilds: Boolean = false,
+    ): Int {
         val toRelease = mutableListOf<SharedMemoryBlock>()
         synchronized(cacheLock) {
             val iter = entries.entries.iterator()
@@ -999,15 +1138,23 @@ class LocalFileMemoryCache(
                 }
             }
             lruBytes = 0L
-            oversizedFiles.clear()
+            if (clearOversized) {
+                oversizedFiles.clear()
+            }
         }
         toRelease.forEach { it.release() }
 
-        val allGuildIds = queueSnapshotProvider?.invoke()?.keys ?: emptySet()
-        if (toRelease.isNotEmpty() && allGuildIds.isNotEmpty() && !shuttingDown.get()) {
-            guildStateNotifier?.invoke(allGuildIds)
+        if (toRelease.isNotEmpty() && !shuttingDown.get()) {
+            if (notifyAllGuilds) {
+                val allGuildIds = queueSnapshotProvider?.invoke()?.keys ?: emptySet()
+                if (allGuildIds.isNotEmpty()) {
+                    guildStateNotifier?.invoke(allGuildIds)
+                }
+            } else {
+                scheduleGuildStateNotify(immediate = true)
+            }
         }
-        return getStats(null)
+        return toRelease.size
     }
 
     /**
